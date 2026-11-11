@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>  // strcmp
@@ -627,6 +628,156 @@ void TestOutOfRangeTokenAborts() {
 #endif  // GTEST_HAS_DEATH_TEST
 }
 
+void TestHeterogeneousLayerActivations() {
+  ModelConfig cfg(Model::GEMMA2_2B, Type::kF32, PromptWrapping::GEMMA_PT);
+  cfg.model_dim = 64;
+  cfg.vocab_size = cfg.max_seq_len = 64;
+  cfg.num_layers = 3;
+  cfg.attention_window_sizes = {16, 64, 16};
+  cfg.layer_configs.resize(3);
+  for (LayerConfig& lc : cfg.layer_configs) {
+    lc.model_dim = 64;
+    lc.ff_hidden_dim = 128;
+    lc.qkv_dim = 64;
+    lc.heads = 8;
+    lc.kv_heads = 4;
+  }
+  cfg.layer_configs[0].heads = cfg.layer_configs[2].heads = 2;
+  cfg.layer_configs[0].kv_heads = cfg.layer_configs[2].kv_heads = 1;
+
+  constexpr size_t kBatch = 4;
+  InferenceArgs inf;
+  inf.seq_len = 64;
+  int toks[kBatch] = {1, 2, 3, 4};
+  const Extents2D x_extents(kBatch, cfg.model_dim);
+  ThreadingContext io_ctx({});
+  auto init_layer = [&](LayerWeightsPtrs& l, uint64_t seed, TestState& st) {
+    for (MatPtr* m : {&l.pre_attention_norm_scale, &l.post_attention_norm_scale,
+                      &l.qkv_einsum_w, &l.attn_vec_einsum_w,
+                      &l.pre_ffw_norm_scale, &l.post_ffw_norm_scale,
+                      &l.gating_einsum_w, &l.linear_w}) {
+      AllocateAndFillRandom(*m, st.ctx.allocator, st.mat_owners, seed++);
+    }
+    l.Fixup(cfg.model, st.mat_owners, st.ctx);
+  };
+
+  for (auto impl :
+       {AttentionImpl::kFlash, AttentionImpl::kFlashTransposedQsBF16}) {
+    RuntimeConfig rt;
+    rt.attention_impl = impl;
+    TestState s;
+    TensorInfoRegistry reg(cfg);
+    KVCache kv(cfg, inf, rt, s.ctx.allocator);
+    Activations act(rt, cfg, kBatch, kv.SeqLen(), s.ctx, s.env.row_ptrs);
+    const size_t full_reps_rows = act.attention.att_out_reps.Rows();
+    // Shrinking batch size for decode must retain full `att_out_reps` capacity.
+    act.SetBatchSize(1);
+    EXPECT_EQ(act.attention.att_out_reps.Rows(), full_reps_rows);
+    act.SetBatchSize(kBatch);
+    EXPECT_GE(act.attention.q.Stride(), 8u * 64u);
+    EXPECT_GE(act.attention.k_tile_vec.Rows(), kBatch * 4u);
+    FillRandom(act.x, 301);
+    AllQueries aq(PromptTokens(toks, kBatch), 0, 0, hwy::Span<KVCache>(&kv, 1));
+    QBatch qb(0, 1, aq);
+    MatStorageT<float> x_ref("x_ref", x_extents, io_ctx.allocator,
+                             MatPadding::kOdd);
+    CopyMat(act.x, x_ref);
+    // Keep one reference MatMulEnv across the 3 layers so autotuning visits
+    // the exact same candidates per shape as `s.env`.
+    TestState ref_s;
+    for (size_t i = 0; i < 3; ++i) {
+      LayerWeightsPtrs layer(i, cfg.layer_configs[i], reg);
+      init_layer(layer, 100 + i * 16, s);
+      TransformerLayer(kBatch, i, layer, act, qb, s.env);
+
+      // Compare each layer against an isolated homogeneous 1-layer reference.
+      ModelConfig ref_cfg = cfg;
+      ref_cfg.num_layers = 1;
+      ref_cfg.layer_configs = {cfg.layer_configs[i]};
+      ref_cfg.attention_window_sizes = {cfg.attention_window_sizes[i]};
+      TensorInfoRegistry ref_reg(ref_cfg);
+      KVCache ref_kv(ref_cfg, inf, rt, ref_s.ctx.allocator);
+      Activations ref_act(rt, ref_cfg, kBatch, ref_kv.SeqLen(), ref_s.ctx,
+                          ref_s.env.row_ptrs);
+      CopyMat(x_ref, ref_act.x);
+      AllQueries ref_aq(PromptTokens(toks, kBatch), 0, 0,
+                        hwy::Span<KVCache>(&ref_kv, 1));
+      QBatch ref_qb(0, 1, ref_aq);
+      LayerWeightsPtrs ref_layer(0, ref_cfg.layer_configs[0], ref_reg);
+      init_layer(ref_layer, 100 + i * 16, ref_s);
+      TransformerLayer(kBatch, 0, ref_layer, ref_act, ref_qb, ref_s.env);
+      for (size_t r = 0; r < kBatch; ++r) {
+        for (size_t c = 0; c < cfg.model_dim; ++c) {
+          ASSERT_TRUE(std::isfinite(act.x.Row(r)[c]));
+          EXPECT_NEAR(act.x.Row(r)[c], ref_act.x.Row(r)[c], 1e-5f)
+              << "impl=" << static_cast<int>(impl) << " layer=" << i
+              << " r=" << r << " c=" << c;
+        }
+      }
+      CopyMat(act.x, x_ref);
+    }
+  }
+
+  // Verify encoder-decoder sizing when layer_configs is empty and
+  // encoder/decoder stacks have heterogeneous heads, kv_heads, qkv_dim, and
+  // ff_hidden_dim.
+  {
+    ModelConfig enc_dec(Model::T5GEMMA_S_S, Type::kF32,
+                        PromptWrapping::GEMMA_PT);
+    enc_dec.model_dim = 64;
+    enc_dec.vocab_size = 64;
+    enc_dec.max_seq_len = 32;
+    enc_dec.num_layers = 0;
+    enc_dec.layer_configs.clear();
+    enc_dec.attention_window_sizes.clear();
+    LayerConfig e0 = enc_dec.encoder_layer_configs[0];
+    e0.model_dim = 64;
+    e0.heads = 2;
+    e0.kv_heads = 1;
+    e0.qkv_dim = 32;
+    e0.ff_hidden_dim = 64;
+    LayerConfig e1 = e0;
+    e1.heads = 4;
+    e1.kv_heads = 2;
+    e1.qkv_dim = 64;
+    e1.ff_hidden_dim = 128;
+    enc_dec.encoder_num_layers = 2;
+    enc_dec.encoder_layer_configs = {e0, e1};
+    enc_dec.encoder_attention_window_sizes = {32, 32};
+    LayerConfig d0 = enc_dec.decoder_layer_configs[0];
+    d0.model_dim = 64;
+    d0.heads = 2;
+    d0.kv_heads = 1;
+    d0.qkv_dim = 32;
+    d0.ff_hidden_dim = 64;
+    LayerConfig d1 = d0;
+    d1.heads = 4;
+    d1.kv_heads = 2;
+    d1.qkv_dim = 64;
+    d1.ff_hidden_dim = 192;
+    enc_dec.decoder_num_layers = 2;
+    enc_dec.decoder_layer_configs = {d0, d1};
+    enc_dec.decoder_attention_window_sizes = {32, 32};
+
+    TestState s;
+    RuntimeConfig rt_cfg;
+    Activations act(rt_cfg, enc_dec, /*batch_size=*/2, /*seq_len=*/8, s.ctx,
+                    s.env.row_ptrs);
+    EXPECT_EQ(MaxQkvDim(enc_dec), 64u);
+    EXPECT_EQ(MaxFFHiddenDim(enc_dec), 192u);
+    EXPECT_EQ(act.attention.q.Cols(), 4u * 64u);
+    EXPECT_EQ(act.attention.att_out.Cols(), 4u * 64u);
+    EXPECT_EQ(act.attention.softmax_max.Cols(), 4u);
+    EXPECT_EQ(act.attention.k_tile_vec.Rows(), 2u * 2u);
+    EXPECT_EQ(act.C1.Cols(), 192u);
+    EXPECT_EQ(act.t5_encoder_q.Cols(), 4u * 64u);
+    EXPECT_EQ(act.t5_encoder_kv.Cols(), 2u * 2u * 64u);
+    EXPECT_EQ(act.t5_encoder_att_out.Cols(), 4u * 64u);
+    EXPECT_EQ(act.t5_encoder_c1.Cols(), 128u);
+    EXPECT_EQ(act.t5_encoder_c2.Cols(), 128u);
+  }
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
 HWY_AFTER_NAMESPACE();
@@ -637,6 +788,7 @@ namespace gcpp {
 HWY_BEFORE_TEST(AttentionTest);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestGemmaAttentionFlash);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestOutOfRangeTokenAborts);
+HWY_EXPORT_AND_TEST_P(AttentionTest, TestHeterogeneousLayerActivations);
 HWY_AFTER_TEST();
 
 }  // namespace gcpp
