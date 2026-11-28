@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <limits>
+#include <vector>
 
 #include "ops/matmul.h"
 #include "util/basics.h"
@@ -351,9 +352,10 @@ void TestAllMatMul() {
   pools.MaybeStopSpinning(threading_args.spin);
 }
 
-// Verifies the direct M <= 4 MxFp4Stream kernel across E8M0 edge scales
+// Verifies the direct MxFp4Stream kernel across E8M0 edge scales
 // {0, 1, 127, 253, 254, 255}, all 16 E2M1 nibble values, subnormal and huge
-// BF16 activations, and partial tail blocks (kc % 32 != 0 with aligned stride).
+// BF16 activations, multi-strip M = 5, and partial tail blocks (kc % 32 != 0
+// with aligned stride).
 void TestMxFp4EdgeCases() {
   ThreadingArgs threading_args;
   ThreadingContext ctx(threading_args);
@@ -397,7 +399,8 @@ void TestMxFp4EdgeCases() {
     }
   }
 
-  MatStorageT<BF16> A_full("A_edge", Extents2D(4, K), env.ctx.allocator,
+  constexpr size_t kEdgeRows = 5;
+  MatStorageT<BF16> A_full("A_edge", Extents2D(kEdgeRows, K), env.ctx.allocator,
                            MatPadding::kOdd);
   ZeroInit(A_full);
   // Row 0: 1e37f on zero/0xFF scale blocks (guards against Inf * 0 = NaN).
@@ -424,12 +427,21 @@ void TestMxFp4EdgeCases() {
     A_full.Row(3)[128 + i] =
         hwy::BF16FromF32((i & 1) ? -1.0f / 4096.0f : 1.0f / 2048.0f);
   }
+  // Row 4 (tail strip at M = 5): min-normal BF16 on e8m0 == 254 (non-zero
+  // output with scale_a > 0, contrasting Row 0's negative deferred scale_a)
+  // plus e8m0 {0, 255} blocks, catching any missing `+ imc` on tail strips.
+  for (size_t i = 0; i < 32; ++i) {
+    A_full.Row(4)[0 + i] = hwy::BF16FromF32(1.17549435e-38f);
+    A_full.Row(4)[128 + i] = hwy::BF16FromF32(
+        ((i % 3) == 0) ? 7.0f * 1.17549435e-38f : -5.0f * 1.17549435e-38f);
+    A_full.Row(4)[160 + i] = hwy::BF16FromF32(-1.17549435e-38f);
+  }
 
   // Promote A_full and BT to float for exact per-(r, c) reference and L1 norm
   // so targets with BF16 FTZ do not flush Block 1's +/-2^-127 weights.
-  MatStorageT<float> A_ref("A_ref", Extents2D(4, K), env.ctx.allocator,
+  MatStorageT<float> A_ref("A_ref", Extents2D(kEdgeRows, K), env.ctx.allocator,
                            MatPadding::kOdd);
-  for (size_t r = 0; r < 4; ++r) {
+  for (size_t r = 0; r < kEdgeRows; ++r) {
     DecompressAndZeroPad(df, A_full.PaddedSpan(), r * A_full.Stride(),
                          A_ref.Row(r), K);
   }
@@ -444,7 +456,7 @@ void TestMxFp4EdgeCases() {
     bias.Row(0)[c] = 0.125f * static_cast<float>(c + 1);
   }
 
-  for (size_t M = 1; M <= 4; ++M) {
+  for (size_t M = 1; M <= kEdgeRows; ++M) {
     MatPtrT<BF16> A_sub("A_sub", Extents2D(M, K));
     A_sub.SetPtr(A_full.Row(0), A_full.Stride());
     for (bool use_add : {false, true}) {
@@ -463,7 +475,7 @@ void TestMxFp4EdgeCases() {
             const float actual = C.Row(r)[c];
             HWY_ASSERT(hwy::ScalarIsFinite(expected));
             HWY_ASSERT(hwy::ScalarIsFinite(actual));
-            if ((r == 1 || r == 2) && !use_add) {
+            if ((r == 1 || r == 2 || r == 4) && !use_add) {
               HWY_ASSERT(expected != 0.0f);
             }
             double abs_dot = 0.0;
@@ -486,8 +498,7 @@ void TestMxFp4EdgeCases() {
 
   // Partial tail block (K = 70, not a multiple of 32) with block-aligned
   // B.Stride() == 96 and non-zero trailing values in cols 70..95, covering
-  // B3A2C0_4Bit (M = 1..4, with row 0 zeroed to cover max_abs == 0) and the
-  // MMDecompress fallback (M = 8).
+  // single-strip (M = 1..4) and multi-strip (M = 6, 8) with row 0 zeroed.
   constexpr size_t kFullK = 96;
   constexpr size_t kSubK = 70;
   MatStorageT<MxFp4Stream> BT_full = GenerateTransposedMat<MxFp4Stream>(
@@ -495,7 +506,7 @@ void TestMxFp4EdgeCases() {
   MatPtrT<MxFp4Stream> BT_sub("BT_sub", Extents2D(N, kSubK));
   BT_sub.SetPtr(BT_full.Span().ptr, kFullK);
   BT_sub.SetScale(BT_full.Scale());
-  static constexpr size_t kTailMs[] = {1, 2, 3, 4, 8};
+  static constexpr size_t kTailMs[] = {1, 2, 3, 4, 6, 8};
   for (size_t tail_M : kTailMs) {
     MatStorageT<BF16> A_tail =
         GenerateMat<BF16>(Extents2D(tail_M, kSubK), MatPadding::kOdd, env.ctx);
@@ -648,6 +659,107 @@ void TestBlock4BiasFor(ThreadingContext& ctx) {
   C_nf.AllocateAndAttachRowPtrs(env.row_ptrs);
   MMOptions options;
   MatMulStatic(A, BT, /*add=*/nullptr, env, C_nf, options);
+  if constexpr (IsQ4_0Stream<TB>()) {
+    // Hoisted sa == 0.0f guard must keep zero A rows finite with +Inf scales.
+    for (size_t i = 0; i < N * kBlocks; ++i) {
+      hwy::CopyBytes(&pinf, base + i * TB::kBlockBytes, sizeof(BF16));
+    }
+    MatStorageT<BF16> A_zero("A_zero", Extents2D(1, kFullK), env.ctx.allocator,
+                             MatPadding::kOdd);
+    ZeroInit(A_zero);
+    MatStorageT<float> add("add", N, env.ctx.allocator);
+    for (size_t c = 0; c < N; ++c) add.Row(0)[c] = static_cast<float>(c + 1);
+    MatStorageT<float> C_z("C_z", Extents2D(1, N), env.ctx.allocator,
+                           MatPadding::kOdd);
+    C_z.AllocateAndAttachRowPtrs(env.row_ptrs);
+    for (const float* add_ptr :
+         {static_cast<const float*>(nullptr), add.PackedScale1()}) {
+      MatMulStatic(A_zero, BT, add_ptr, env, C_z, options);
+      for (size_t c = 0; c < N; ++c) {
+        HWY_ASSERT_EQ(add_ptr ? add_ptr[c] : 0.0f, C_z.Row(0)[c]);
+      }
+    }
+  }
+}
+
+// Verifies hoisted MMQuantA indexing across M > 4 on all Highway targets
+// (including SSE4/EMU128 skipped by TestAllMatMul): non-zero range_mc.begin()
+// via NT_MT/SFC at M = 17, Parallelism::kNone + concurrent kWithinCluster,
+// TwoMatMulStatic at M = 9, and parallel QuantizeA + multi-kc (K > kMaxKC)
+// across tail widths at M = 6, 7.
+template <typename TB>
+void TestBlock4HoistedLargeMFor(ThreadingContext& ctx) {
+  MatMulEnv env(ctx);
+  env.print_config = false;
+  env.print_best = false;
+  // M = 17 sweeps autotune candidates until NT_MT/SFC splits M
+  // (range_mc.begin() > 0).
+  {
+    constexpr size_t M = 17, K = 128, N = 32;
+    auto A = GenerateMat<BF16>(Extents2D(M, K), MatPadding::kOdd, ctx);
+    auto B1 =
+        GenerateTransposedMat<TB>(Extents2D(N, K), MatPadding::kPacked, ctx);
+    auto B2 =
+        GenerateTransposedMat<TB>(Extents2D(N, K), MatPadding::kPacked, ctx);
+    B2.SetScale(B1.Scale() * 0.5f);
+    MatStorageT<BF16> C1_s("C1_s", Extents2D(M, N), ctx.allocator,
+                           MatPadding::kOdd);
+    MatStorageT<BF16> C2_s("C2_s", Extents2D(M, N), ctx.allocator,
+                           MatPadding::kOdd);
+    MatStorageT<BF16> C1("C1", Extents2D(M, N), ctx.allocator,
+                         MatPadding::kOdd);
+    MatStorageT<BF16> C2("C2", Extents2D(M, N), ctx.allocator,
+                         MatPadding::kOdd);
+    C1.AllocateAndAttachRowPtrs(env.row_ptrs);
+    MatMulSlow(A, B1, nullptr, env, C1_s);
+    MatMulSlow(A, B2, nullptr, env, C2_s);
+    std::atomic<bool> saw_nonzero_mc_begin = false;
+    MMOptions options;
+    auto copy_c2 = [&](RowPtrsBF, IndexRange range_r, IndexRange range_c,
+                       StridedViewBF c2_view, size_t) {
+      if (range_r.begin() > 0) saw_nonzero_mc_begin.store(true);
+      for (size_t ir = 0; ir < range_r.Num(); ++ir) {
+        hwy::CopyBytes(c2_view.Row(ir),
+                       C2.Row(range_r.begin() + ir) + range_c.begin(),
+                       range_c.Num() * sizeof(BF16));
+      }
+    };
+    options.SetFunc(copy_c2);
+    for (size_t rep = 0; rep < 64 && !saw_nonzero_mc_begin.load(); ++rep) {
+      TwoMatMulStatic(A, B1, B2, env, C1, options);
+      AssertClose(A, B1, C1_s, C1, ctx.allocator, env.row_ptrs, __LINE__);
+      AssertClose(A, B2, C2_s, C2, ctx.allocator, env.row_ptrs, __LINE__);
+    }
+    HWY_ASSERT(saw_nonzero_mc_begin.load());
+
+    MMOptions opt_none;
+    opt_none.parallelism = Parallelism::kNone;
+    MatMulStatic(A, B1, nullptr, env, C1, opt_none);
+    AssertClose(A, B1, C1_s, C1, ctx.allocator, env.row_ptrs, __LINE__);
+
+    const size_t num_clusters = ctx.pools.NumClusters();
+    std::vector<MatStorageT<BF16>> C_cl;
+    C_cl.reserve(num_clusters);
+    for (size_t c = 0; c < num_clusters; ++c) {
+      C_cl.emplace_back("C_cl", Extents2D(M, N), ctx.allocator,
+                        MatPadding::kOdd);
+      C_cl.back().AllocateAndAttachRowPtrs(env.row_ptrs);
+    }
+    ParallelForAcrossClusters(
+        num_clusters, ctx, ctx.pool_callers.Get(Callers::kTest),
+        [&](size_t task, size_t cluster_idx) HWY_ATTR {
+          MMOptions opt_cl;
+          opt_cl.parallelism = Parallelism::kWithinCluster;
+          opt_cl.cluster_idx = static_cast<uint32_t>(cluster_idx);
+          MatMulStatic(A, B1, nullptr, env, C_cl[task], opt_cl);
+        });
+    for (size_t c = 0; c < num_clusters; ++c) {
+      AssertClose(A, B1, C1_s, C_cl[c], ctx.allocator, env.row_ptrs, __LINE__);
+    }
+  }
+  TestMatMul<BF16, TB, BF16>(9, 128, 32, /*add=*/false, env, __LINE__);
+  TestMatMul<BF16, TB, BF16>(6, kMaxKC + 96, 32, /*add=*/false, env, __LINE__);
+  TestMatMul<F32, TB, F32>(7, kMaxKC + 96, 32, /*add=*/true, env, __LINE__);
 }
 
 void TestBlock4Bias() {
@@ -655,6 +767,8 @@ void TestBlock4Bias() {
   ThreadingContext ctx(threading_args);
   TestBlock4BiasFor<Q4_0Stream>(ctx);
   TestBlock4BiasFor<MxFp4Stream>(ctx);
+  TestBlock4HoistedLargeMFor<Q4_0Stream>(ctx);
+  TestBlock4HoistedLargeMFor<MxFp4Stream>(ctx);
 }
 
 // NOLINTNEXTLINE(google-readability-namespace-comments)

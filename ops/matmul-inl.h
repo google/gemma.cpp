@@ -611,6 +611,78 @@ struct Block4Traits<MxFp4Stream> {
 // Stateless, wraps member functions. Contains the innermost 2-4 loops.
 class MMKernel {
  public:
+  template <typename TB>
+  static HWY_INLINE bool CanUse4BitKernel(
+      const MatPtrT<TB>& B, const MatPtrT<TB>* B2,
+      const IndexRangePartition& ranges_kc) {
+    if constexpr (IsQ4_0Stream<TB>() || IsMxFp4Stream<TB>()) {
+      // Every kc tile starts at ikc * TaskSize(), so checking alignment and
+      // kMaxKC once per call ensures all tiles (and B2 in TwoMatMul) take one
+      // path without mixing fast and generic paths or violating MxFp4 scaling.
+      return B.Stride() % TB::kBlockSize == 0 &&
+             (B2 == nullptr || B2->Stride() % TB::kBlockSize == 0) &&
+             ranges_kc.TaskSize() <= kMaxKC &&
+             (ranges_kc.NumTasks() == 1 ||
+              ranges_kc.TaskSize() % TB::kBlockSize == 0);
+    }
+    return false;
+  }
+
+  template <typename TB, class Parallel>
+  static HWY_NOINLINE HWY_ATTR void QuantizeA(const StridedViewBF A,
+                                              const MMArgs& args,
+                                              const Parallel& parallel,
+                                              MMQuantA& qa) {
+    using Traits = Block4Traits<TB>;
+    static constexpr size_t kBlockSize = Traits::kBlockSize;
+    static_assert(kBlockSize == 32);
+    const size_t M = args.M;
+    const size_t K = A.Cols();
+    const size_t num_kc = args.ranges_kc.NumTasks();
+    qa.EnsureCapacity(M, K, num_kc, args.line_bytes);
+    HWY_DASSERT(qa.q_a_stride % kBlockSize == 0);
+
+    auto quantize_row = [&](size_t r) HWY_ATTR {
+      const BF16* HWY_RESTRICT ar = A.Row(r);
+      int8_t* HWY_RESTRICT q_row = qa.q_a.data() + r * qa.q_a_stride;
+      int32_t* HWY_RESTRICT b_row = qa.bias_sum_a.data() + r * qa.bias_stride;
+      for (size_t ikc = 0; ikc < num_kc; ++ikc) {
+        const IndexRange range_kc = args.ranges_kc.Range(ikc);
+        const size_t col0 = range_kc.begin();
+        const size_t kc = range_kc.Num();
+        HWY_DASSERT(col0 % kBlockSize == 0);
+        const size_t num_blocks = hwy::DivCeil(kc, kBlockSize);
+        const float max_abs = QuantizeActivationRow<Traits::kBias>(
+            ar + col0, kc, num_blocks, q_row + col0, b_row + col0 / kBlockSize);
+        float sa;
+        if constexpr (Traits::kPostScale != 1.0f) {
+          // Multiply by kPostScale before / 127 when safe so tiny BF16 inputs
+          // (e.g. 2^-126) avoid subnormal rounding/FTZ. For huge inputs
+          // (> 1e30), store negative sa to defer kPostScale in finish_row so
+          // max_abs * kPostScale cannot overflow to +Inf (0 * Inf = NaN).
+          if (HWY_UNLIKELY(max_abs > 1e30f)) {
+            sa = -(max_abs / 127.0f);
+          } else {
+            sa = (max_abs * Traits::kPostScale) / 127.0f;
+          }
+        } else {
+          sa = max_abs / 127.0f;
+        }
+        qa.scale_a[ikc * M + r] = sa;
+      }
+    };
+
+    if (M == 1 || M * K < 32768) {
+      for (size_t r = 0; r < M; ++r) {
+        quantize_row(r);
+      }
+    } else {
+      parallel.ForRangeMC(
+          args.env.ctx, IndexRange(0, M), args.options.cluster_idx,
+          [&](size_t r, size_t /*worker*/) HWY_ATTR { quantize_row(r); });
+    }
+  }
+
   // Loop over NC/MC/KC, called from the outer loops. The MOMMS B3A2C0 reads
   // `mc x kc` of A, `nc x kc` of B, and updates the `mc x nc` `C_MC_NC`.
   // `CView` is either `RowPtrs<TC>` or `StridedView<TC>`.
@@ -620,14 +692,8 @@ class MMKernel {
                      const IndexRange& range_nc, const MMArgs& args,
                      Tag out_tag, CView C_MC_NC) {
     if constexpr (IsQ4_0Stream<TB>() || IsMxFp4Stream<TB>()) {
-      // Fast path: direct INT8 x 4-bit quantized dot-product kernel for small
-      // mc tiles (<= 4) with block-aligned K and row strides. Gate on
-      // TaskSize() rather than range_mc.Num() so remainder tiles of larger mc
-      // never mix fast and generic paths within a single MatMul call.
-      if (HWY_LIKELY(args.ranges_mc.TaskSize() <= 4 &&
-                     range_kc.begin() % TB::kBlockSize == 0 &&
-                     B.Stride() % TB::kBlockSize == 0)) {
-        B3A2C0_4Bit(A, B, range_mc, range_kc, range_nc, args, out_tag, C_MC_NC);
+      if (HWY_LIKELY(args.quant_a != nullptr)) {
+        B3A2C0_4Bit(B, range_mc, range_kc, range_nc, args, out_tag, C_MC_NC);
         return;
       }
     }
@@ -1164,13 +1230,13 @@ class MMKernel {
 
   template <size_t kRowsAC, typename TB, class DU8, class DF4, class Tag,
             class CView>
-  static HWY_INLINE HWY_ATTR void LoopKC_4BitCols(
-      const DU8 du8, const DF4 df4, const int8_t (*q_a)[kMaxKC],
-      const int32_t (*bias_sum_a)[kMaxKC / Block4Traits<TB>::kBlockSize],
-      const float (&scale_a)[kRowsAC], const bool (&split_post_scale)[kRowsAC],
-      const uint8_t* HWY_RESTRICT B_base, size_t b_stride, size_t num_blocks,
-      size_t col0, const IndexRange& range_nc, const float scale,
-      const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
+  static HWY_INLINE HWY_ATTR void LoopKC_4BitStrip(
+      const DU8 du8, const DF4 df4, const int8_t* HWY_RESTRICT qa_base,
+      size_t qa_stride, const int32_t* HWY_RESTRICT bs_base, size_t bs_stride,
+      const float* HWY_RESTRICT scale_a_ptr, const uint8_t* HWY_RESTRICT ptr_b0,
+      const uint8_t* HWY_RESTRICT ptr_b1, const uint8_t* HWY_RESTRICT ptr_b2,
+      const uint8_t* HWY_RESTRICT ptr_b3, size_t num_blocks, const float scale,
+      const float* HWY_RESTRICT add_row, size_t imc, Tag tag, CView C_MC_NR) {
     using Traits = Block4Traits<TB>;
     static constexpr size_t kBlockSize = Traits::kBlockSize;
     static_assert(Traits::kMaxBiasedWeight <= 127,
@@ -1195,172 +1261,233 @@ class MMKernel {
     const VU8 mask_0f = hn::Set(du8, 0x0F);
     const auto unpack_const = Traits::UnpackConst(du8);
 
+    VF4 sum0 = hn::Zero(df4);
+    VF4 sum1 = hn::Zero(df4);
+    VF4 sum2 = hn::Zero(df4);
+    VF4 sum3 = hn::Zero(df4);
+
+    // Zero rows have zeroed q_a and bias_sum_a, so skipping them only in
+    // finish_row keeps the inner block loop branch-free and frees 4 XMM regs.
+    for (size_t b = 0; b < num_blocks; ++b) {
+      hwy::Prefetch(ptr_b0 + (b + 4) * kBlockBytes);
+      hwy::Prefetch(ptr_b1 + (b + 4) * kBlockBytes);
+      hwy::Prefetch(ptr_b2 + (b + 4) * kBlockBytes);
+      hwy::Prefetch(ptr_b3 + (b + 4) * kBlockBytes);
+
+      const uint8_t* blk0 = ptr_b0 + b * kBlockBytes;
+      const uint8_t* blk1 = ptr_b1 + b * kBlockBytes;
+      const uint8_t* blk2 = ptr_b2 + b * kBlockBytes;
+      const uint8_t* blk3 = ptr_b3 + b * kBlockBytes;
+
+      const VF4 v_sb = Traits::LoadScales4(df4, blk0, blk1, blk2, blk3);
+
+      if constexpr (kWide32) {
+        const VU8 b0 = Traits::UnpackBlock32(blk0, du8, mask_0f, unpack_const);
+        const VU8 b1 = Traits::UnpackBlock32(blk1, du8, mask_0f, unpack_const);
+        const VU8 b2 = Traits::UnpackBlock32(blk2, du8, mask_0f, unpack_const);
+        const VU8 b3 = Traits::UnpackBlock32(blk3, du8, mask_0f, unpack_const);
+
+        auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
+          const VI8 a = hn::Load(di8, qa_base + r * qa_stride + b * kBlockSize);
+          const auto acc0 = Dot4Bit32(di32, b0, a);
+          const auto acc1 = Dot4Bit32(di32, b1, a);
+          const auto acc2 = Dot4Bit32(di32, b2, a);
+          const auto acc3 = Dot4Bit32(di32, b3, a);
+
+          int32_t bias_sum = 0;
+          if constexpr (Traits::kBias != 0) {
+            bias_sum = bs_base[r * bs_stride + b];
+          }
+          const VF4 dot_f = TransposeReduce4<Traits::kBias != 0>(
+              di32, df4, acc0, acc1, acc2, acc3, bias_sum);
+          sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
+        };
+
+        accumulate_row(0, sum0);
+        if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
+        if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
+        if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+      } else {
+        VU8 b0_low, b0_high;
+        VU8 b1_low, b1_high;
+        VU8 b2_low, b2_high;
+        VU8 b3_low, b3_high;
+        Traits::UnpackBlock16(blk0, du8, mask_0f, unpack_const, b0_low,
+                              b0_high);
+        Traits::UnpackBlock16(blk1, du8, mask_0f, unpack_const, b1_low,
+                              b1_high);
+        Traits::UnpackBlock16(blk2, du8, mask_0f, unpack_const, b2_low,
+                              b2_high);
+        Traits::UnpackBlock16(blk3, du8, mask_0f, unpack_const, b3_low,
+                              b3_high);
+
+        auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
+          const int8_t* HWY_RESTRICT qa_r = qa_base + r * qa_stride;
+          const VI8 a_low = hn::Load(di8, qa_r + b * kBlockSize);
+          const VI8 a_high =
+              hn::Load(di8, qa_r + b * kBlockSize + kBlockSize / 2);
+
+          const VI32 acc0 = Dot4Bit16x2(di32, b0_low, b0_high, a_low, a_high);
+          const VI32 acc1 = Dot4Bit16x2(di32, b1_low, b1_high, a_low, a_high);
+          const VI32 acc2 = Dot4Bit16x2(di32, b2_low, b2_high, a_low, a_high);
+          const VI32 acc3 = Dot4Bit16x2(di32, b3_low, b3_high, a_low, a_high);
+
+          int32_t bias_sum = 0;
+          if constexpr (Traits::kBias != 0) {
+            bias_sum = bs_base[r * bs_stride + b];
+          }
+          const VF4 dot_f = TransposeReduce4<Traits::kBias != 0>(
+              di32, df4, acc0, acc1, acc2, acc3, bias_sum);
+          sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
+        };
+
+        accumulate_row(0, sum0);
+        if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
+        if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
+        if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+      }
+    }
+
+    auto finish_row = [&](size_t r, VF4 s) HWY_ATTR {
+      const float sa = scale_a_ptr[r];
+      if (HWY_UNLIKELY(sa == 0.0f)) return hn::Zero(df4);
+      VF4 s_scaled = hn::Mul(s, hn::Set(df4, sa));
+      if constexpr (Traits::kPostScale != 1.0f) {
+        // Negative sa encodes a deferred kPostScale multiply (max_abs > 1e30).
+        if (HWY_UNLIKELY(sa < 0.0f)) {
+          s_scaled = hn::Mul(s_scaled, hn::Set(df4, -Traits::kPostScale));
+        }
+      }
+      const float s0 = hn::GetLane(s_scaled);
+      const float s2 = hn::ExtractLane(s_scaled, 1);
+      const float s1 = hn::ExtractLane(s_scaled, 2);
+      const float s3 = hn::ExtractLane(s_scaled, 3);
+      return hn::Dup128VecFromValues(df4, s0, s1, s2, s3);
+    };
+
+    sum0 = finish_row(0, sum0);
+    if constexpr (kRowsAC > 1) sum1 = finish_row(1, sum1);
+    if constexpr (kRowsAC > 2) sum2 = finish_row(2, sum2);
+    if constexpr (kRowsAC > 3) sum3 = finish_row(3, sum3);
+
+    MMStoreHorizontalSumsIntoC<kRowsAC> horz;
+    horz.Store(df4, sum0, sum1, sum2, sum3, scale, add_row, imc, tag, C_MC_NR);
+  }
+
+  // HWY_NOINLINE gives each strip width an isolated register-allocation scope.
+  template <size_t kRowsAC, typename TB, class DU8, class DF4, class Tag,
+            class CView>
+  static HWY_NOINLINE HWY_ATTR void LoopKC_4BitColsFor(
+      const DU8 du8, const DF4 df4, const MMQuantA& qa,
+      const IndexRange& range_mc, size_t imc_begin, size_t imc_end, size_t ikc,
+      size_t col0, size_t num_blocks, const uint8_t* HWY_RESTRICT B_base,
+      size_t b_stride, const IndexRange& range_nc, const float scale,
+      const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
+    using Traits = Block4Traits<TB>;
+    static constexpr size_t kBlockSize = Traits::kBlockSize;
+    static constexpr size_t kBlockBytes = Traits::kBlockBytes;
+
+    const size_t row0 = range_mc.begin() + imc_begin;
+    const size_t blk0 = col0 / kBlockSize;
+    const size_t b_row_bytes = (b_stride / kBlockSize) * kBlockBytes;
+    const uint8_t* HWY_RESTRICT b_col0 = B_base + blk0 * kBlockBytes;
+    const int8_t* HWY_RESTRICT qa_tile =
+        qa.q_a.data() + row0 * qa.q_a_stride + col0;
+    const int32_t* HWY_RESTRICT bs_tile =
+        qa.bias_sum_a.data() + row0 * qa.bias_stride + blk0;
+    const float* HWY_RESTRICT sa_tile = qa.scale_a.data() + ikc * qa.M + row0;
+
+    // Outer inc keeps kNR packed rows of B resident in L1 across all mc strips.
     for (size_t inc = 0; inc < range_nc.Num(); inc += kNR) {
       const size_t row_b = range_nc.begin() + inc;
       const CView C_MC_NR = C_MC_NC.View(0, inc, kNR);
       const float* HWY_RESTRICT add_row = add ? add + row_b : nullptr;
+      const uint8_t* ptr_b0 = b_col0 + row_b * b_row_bytes;
+      const uint8_t* ptr_b1 = ptr_b0 + b_row_bytes;
+      const uint8_t* ptr_b2 = ptr_b0 + 2 * b_row_bytes;
+      const uint8_t* ptr_b3 = ptr_b0 + 3 * b_row_bytes;
 
-      const uint8_t* ptr_b0 =
-          B_base + ((row_b + 0) * b_stride + col0) / kBlockSize * kBlockBytes;
-      const uint8_t* ptr_b1 =
-          B_base + ((row_b + 1) * b_stride + col0) / kBlockSize * kBlockBytes;
-      const uint8_t* ptr_b2 =
-          B_base + ((row_b + 2) * b_stride + col0) / kBlockSize * kBlockBytes;
-      const uint8_t* ptr_b3 =
-          B_base + ((row_b + 3) * b_stride + col0) / kBlockSize * kBlockBytes;
-
-      VF4 sum0 = hn::Zero(df4);
-      VF4 sum1 = hn::Zero(df4);
-      VF4 sum2 = hn::Zero(df4);
-      VF4 sum3 = hn::Zero(df4);
-
-      for (size_t b = 0; b < num_blocks; ++b) {
-        hwy::Prefetch(ptr_b0 + (b + 4) * kBlockBytes);
-        hwy::Prefetch(ptr_b1 + (b + 4) * kBlockBytes);
-        hwy::Prefetch(ptr_b2 + (b + 4) * kBlockBytes);
-        hwy::Prefetch(ptr_b3 + (b + 4) * kBlockBytes);
-
-        const uint8_t* blk0 = ptr_b0 + b * kBlockBytes;
-        const uint8_t* blk1 = ptr_b1 + b * kBlockBytes;
-        const uint8_t* blk2 = ptr_b2 + b * kBlockBytes;
-        const uint8_t* blk3 = ptr_b3 + b * kBlockBytes;
-
-        const VF4 v_sb = Traits::LoadScales4(df4, blk0, blk1, blk2, blk3);
-
-        if constexpr (kWide32) {
-          const VU8 b0 =
-              Traits::UnpackBlock32(blk0, du8, mask_0f, unpack_const);
-          const VU8 b1 =
-              Traits::UnpackBlock32(blk1, du8, mask_0f, unpack_const);
-          const VU8 b2 =
-              Traits::UnpackBlock32(blk2, du8, mask_0f, unpack_const);
-          const VU8 b3 =
-              Traits::UnpackBlock32(blk3, du8, mask_0f, unpack_const);
-
-          auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
-            if (scale_a[r] == 0.0f) return;
-
-            const VI8 a = hn::Load(di8, q_a[r] + b * kBlockSize);
-            const auto acc0 = Dot4Bit32(di32, b0, a);
-            const auto acc1 = Dot4Bit32(di32, b1, a);
-            const auto acc2 = Dot4Bit32(di32, b2, a);
-            const auto acc3 = Dot4Bit32(di32, b3, a);
-
-            int32_t bias_sum = 0;
-            if constexpr (Traits::kBias != 0) bias_sum = bias_sum_a[r][b];
-            const VF4 dot_f = TransposeReduce4<Traits::kBias != 0>(
-                di32, df4, acc0, acc1, acc2, acc3, bias_sum);
-            sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
-          };
-
-          accumulate_row(0, sum0);
-          if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
-          if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
-          if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
-        } else {
-          VU8 b0_low, b0_high;
-          VU8 b1_low, b1_high;
-          VU8 b2_low, b2_high;
-          VU8 b3_low, b3_high;
-          Traits::UnpackBlock16(blk0, du8, mask_0f, unpack_const, b0_low,
-                                b0_high);
-          Traits::UnpackBlock16(blk1, du8, mask_0f, unpack_const, b1_low,
-                                b1_high);
-          Traits::UnpackBlock16(blk2, du8, mask_0f, unpack_const, b2_low,
-                                b2_high);
-          Traits::UnpackBlock16(blk3, du8, mask_0f, unpack_const, b3_low,
-                                b3_high);
-
-          auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
-            if (scale_a[r] == 0.0f) return;
-
-            const VI8 a_low = hn::Load(di8, q_a[r] + b * kBlockSize);
-            const VI8 a_high =
-                hn::Load(di8, q_a[r] + b * kBlockSize + kBlockSize / 2);
-
-            const VI32 acc0 = Dot4Bit16x2(di32, b0_low, b0_high, a_low, a_high);
-            const VI32 acc1 = Dot4Bit16x2(di32, b1_low, b1_high, a_low, a_high);
-            const VI32 acc2 = Dot4Bit16x2(di32, b2_low, b2_high, a_low, a_high);
-            const VI32 acc3 = Dot4Bit16x2(di32, b3_low, b3_high, a_low, a_high);
-
-            int32_t bias_sum = 0;
-            if constexpr (Traits::kBias != 0) bias_sum = bias_sum_a[r][b];
-            const VF4 dot_f = TransposeReduce4<Traits::kBias != 0>(
-                di32, df4, acc0, acc1, acc2, acc3, bias_sum);
-            sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
-          };
-
-          accumulate_row(0, sum0);
-          if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
-          if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
-          if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+      if constexpr (kRowsAC == kMaxMR) {
+        HWY_DASSERT(imc_begin == 0);
+        for (size_t imc = 0; imc < imc_end; imc += kMaxMR) {
+          LoopKC_4BitStrip<kMaxMR, TB>(
+              du8, df4, qa_tile + imc * qa.q_a_stride, qa.q_a_stride,
+              bs_tile + imc * qa.bias_stride, qa.bias_stride, sa_tile + imc,
+              ptr_b0, ptr_b1, ptr_b2, ptr_b3, num_blocks, scale, add_row, imc,
+              tag, C_MC_NR);
         }
+      } else {
+        LoopKC_4BitStrip<kRowsAC, TB>(du8, df4, qa_tile, qa.q_a_stride, bs_tile,
+                                      qa.bias_stride, sa_tile, ptr_b0, ptr_b1,
+                                      ptr_b2, ptr_b3, num_blocks, scale,
+                                      add_row, imc_begin, tag, C_MC_NR);
       }
-
-      auto finish_row = [&](size_t r, VF4 s) HWY_ATTR {
-        VF4 s_scaled = hn::Mul(s, hn::Set(df4, scale_a[r]));
-        if constexpr (Traits::kPostScale != 1.0f) {
-          if (HWY_UNLIKELY(split_post_scale[r])) {
-            s_scaled = hn::Mul(s_scaled, hn::Set(df4, Traits::kPostScale));
-          }
-        }
-        const float s0 = hn::GetLane(s_scaled);
-        const float s2 = hn::ExtractLane(s_scaled, 1);
-        const float s1 = hn::ExtractLane(s_scaled, 2);
-        const float s3 = hn::ExtractLane(s_scaled, 3);
-        return hn::Dup128VecFromValues(df4, s0, s1, s2, s3);
-      };
-
-      sum0 = finish_row(0, sum0);
-      if constexpr (kRowsAC > 1) sum1 = finish_row(1, sum1);
-      if constexpr (kRowsAC > 2) sum2 = finish_row(2, sum2);
-      if constexpr (kRowsAC > 3) sum3 = finish_row(3, sum3);
-
-      MMStoreHorizontalSumsIntoC<kRowsAC> horz;
-      horz.Store(df4, sum0, sum1, sum2, sum3, scale, add_row, /*imc=*/0, tag,
-                 C_MC_NR);
     }
   }
 
-  template <size_t kRowsAC, typename TB, class Tag, class CView>
-  static HWY_INLINE HWY_ATTR void LoopKC_4Bit(
-      const StridedViewBF A_view, const MatPtrT<TB>& B,
-      const PackedSpan<const TB>& B_span, size_t kc, size_t num_blocks,
-      size_t col0, const IndexRange& range_nc, const float scale,
+  template <typename TB, class DU8, class DF4, class Tag, class CView>
+  static HWY_INLINE HWY_ATTR void LoopKC_4BitCols(
+      const DU8 du8, const DF4 df4, const MMQuantA& qa,
+      const IndexRange& range_mc, size_t ikc, size_t col0, size_t num_blocks,
+      const uint8_t* HWY_RESTRICT B_base, size_t b_stride,
+      const IndexRange& range_nc, const float scale,
       const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
+    static_assert(kMaxMR == 4);
+    const size_t mc = range_mc.Num();
+    const size_t mc_full = (mc / kMaxMR) * kMaxMR;
+    if (mc_full != 0) {
+      LoopKC_4BitColsFor<kMaxMR, TB>(
+          du8, df4, qa, range_mc, /*imc_begin=*/0, mc_full, ikc, col0,
+          num_blocks, B_base, b_stride, range_nc, scale, add, tag, C_MC_NC);
+    }
+    switch (mc - mc_full) {
+      case 0:
+        break;
+      case 1:
+        LoopKC_4BitColsFor<1, TB>(du8, df4, qa, range_mc, mc_full, mc, ikc,
+                                  col0, num_blocks, B_base, b_stride, range_nc,
+                                  scale, add, tag, C_MC_NC);
+        break;
+      case 2:
+        LoopKC_4BitColsFor<2, TB>(du8, df4, qa, range_mc, mc_full, mc, ikc,
+                                  col0, num_blocks, B_base, b_stride, range_nc,
+                                  scale, add, tag, C_MC_NC);
+        break;
+      case 3:
+        LoopKC_4BitColsFor<3, TB>(du8, df4, qa, range_mc, mc_full, mc, ikc,
+                                  col0, num_blocks, B_base, b_stride, range_nc,
+                                  scale, add, tag, C_MC_NC);
+        break;
+      default:
+        HWY_UNREACHABLE;
+    }
+  }
+
+  // HWY_NOINLINE keeps the 4-bit path off B3A2C0's 50 KiB B_storage frame.
+  template <typename TB, typename Tag, class CView>
+  static HWY_NOINLINE HWY_ATTR void B3A2C0_4Bit(const MatPtrT<TB>& B,
+                                                const IndexRange& range_mc,
+                                                const IndexRange& range_kc,
+                                                const IndexRange& range_nc,
+                                                const MMArgs& args, Tag out_tag,
+                                                CView C_MC_NC) {
     using Traits = Block4Traits<TB>;
     static constexpr size_t kBlockSize = Traits::kBlockSize;
-
-    HWY_DASSERT(kRowsAC <= kMaxMR);
+    HWY_DASSERT(args.quant_a != nullptr);
+    const size_t kc = range_kc.Num();
+    const size_t col0 = range_kc.begin();
+    const size_t num_blocks = hwy::DivCeil(kc, kBlockSize);
+    const size_t ikc =
+        (args.ranges_kc.NumTasks() == 1) ? 0 : col0 / args.ranges_kc.TaskSize();
+    HWY_DASSERT(col0 == ikc * args.ranges_kc.TaskSize());
     HWY_DASSERT(num_blocks <= kMaxKC / kBlockSize);
     HWY_DASSERT(range_nc.Num() % kNR == 0);
     HWY_DASSERT(col0 % kBlockSize == 0 && B.Stride() % kBlockSize == 0);
 
-    float scale_a[kRowsAC];
-    bool split_post_scale[kRowsAC];
-    HWY_ALIGN int8_t q_a[kRowsAC][kMaxKC];
-    HWY_ALIGN int32_t bias_sum_a[kRowsAC][kMaxKC / kBlockSize];
-    for (size_t r = 0; r < kRowsAC; ++r) {
-      const float max_abs = QuantizeActivationRow<Traits::kBias>(
-          A_view.Row(r), kc, num_blocks, q_a[r], bias_sum_a[r]);
-      if constexpr (Traits::kPostScale != 1.0f) {
-        // Multiply by kPostScale before / 127 when safe so tiny BF16 inputs
-        // (e.g. 2^-126) avoid subnormal rounding/FTZ, while huge finite inputs
-        // (> 1e30) split the multiplies so max_abs * kPostScale cannot overflow
-        // to +Inf (which would turn 0 * Inf into NaN).
-        split_post_scale[r] = HWY_UNLIKELY(max_abs > 1e30f);
-        scale_a[r] = split_post_scale[r]
-                         ? (max_abs / 127.0f)
-                         : ((max_abs * Traits::kPostScale) / 127.0f);
-      } else {
-        split_post_scale[r] = false;
-        scale_a[r] = max_abs / 127.0f;
-      }
-    }
-
     const uint8_t* HWY_RESTRICT B_base =
-        reinterpret_cast<const uint8_t*>(B_span.ptr);
+        reinterpret_cast<const uint8_t*>(B.PaddedSpan().ptr);
     const size_t b_stride = B.Stride();
+    const float scale = args.scale_A * B.Scale();
 
     const hn::CappedTag<uint8_t, 32> du8;
     if constexpr (hn::MaxLanes(du8) == 32) {
@@ -1368,54 +1495,17 @@ class MMKernel {
         const hn::Rebind<float,
                          hn::Half<hn::Repartition<int32_t, decltype(du8)>>>
             df4;
-        LoopKC_4BitCols<kRowsAC, TB>(du8, df4, q_a, bias_sum_a, scale_a,
-                                     split_post_scale, B_base, b_stride,
-                                     num_blocks, col0, range_nc, scale, add,
-                                     tag, C_MC_NC);
+        LoopKC_4BitCols<TB>(du8, df4, *args.quant_a, range_mc, ikc, col0,
+                            num_blocks, B_base, b_stride, range_nc, scale,
+                            args.add, out_tag, C_MC_NC);
         return;
       }
     }
     const hn::Full128<uint8_t> du8_16;
     const hn::Full128<float> df4_16;
-    LoopKC_4BitCols<kRowsAC, TB>(du8_16, df4_16, q_a, bias_sum_a, scale_a,
-                                 split_post_scale, B_base, b_stride, num_blocks,
-                                 col0, range_nc, scale, add, tag, C_MC_NC);
-  }
-
-  // HWY_NOINLINE keeps q_a off B3A2C0's 50 KiB B_storage stack frame.
-  template <typename TB, typename Tag, class CView>
-  static HWY_NOINLINE HWY_ATTR void B3A2C0_4Bit(
-      const StridedViewBF A, const MatPtrT<TB>& B, const IndexRange& range_mc,
-      const IndexRange& range_kc, const IndexRange& range_nc,
-      const MMArgs& args, Tag out_tag, CView C_MC_NC) {
-    HWY_DASSERT(range_mc.Num() >= 1 && range_mc.Num() <= kMaxMR);
-    const size_t kc = range_kc.Num();
-    const size_t num_blocks = hwy::DivCeil(kc, TB::kBlockSize);
-    const StridedViewBF A_view = A.View(range_mc.begin(), range_kc.begin(), kc);
-    const PackedSpan<const TB> B_span = B.PaddedSpan();
-    const size_t col0 = range_kc.begin();
-    const float scale = args.scale_A * B.Scale();
-
-    switch (range_mc.Num()) {
-      case 1:
-        LoopKC_4Bit<1>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
-                       args.add, out_tag, C_MC_NC);
-        break;
-      case 2:
-        LoopKC_4Bit<2>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
-                       args.add, out_tag, C_MC_NC);
-        break;
-      case 3:
-        LoopKC_4Bit<3>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
-                       args.add, out_tag, C_MC_NC);
-        break;
-      case 4:
-        LoopKC_4Bit<4>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
-                       args.add, out_tag, C_MC_NC);
-        break;
-      default:
-        HWY_UNREACHABLE;
-    }
+    LoopKC_4BitCols<TB>(du8_16, df4_16, *args.quant_a, range_mc, ikc, col0,
+                        num_blocks, B_base, b_stride, range_nc, scale, args.add,
+                        out_tag, C_MC_NC);
   }
 };
 
@@ -1521,12 +1611,20 @@ class MMLoops {
   template <typename TB, typename TC>
   static HWY_NOINLINE void Dispatch(const StridedViewBF A, const MatPtrT<TB>& B,
                                     const MatPtrT<TB>* B2, RowPtrs<TC> C,
-                                    const MMArgs& args) {
+                                    MMArgs& args) {
     GCPP_ZONE(args.env.ctx, args.env.ctx.Worker(args.options.cluster_idx),
               Zones::kMMDispatch);
 
     DispatchParallelism(
         args.options.parallelism, [&](const auto& parallel) HWY_ATTR {
+          if constexpr (IsQ4_0Stream<TB>() || IsMxFp4Stream<TB>()) {
+            if (HWY_LIKELY(MMKernel::CanUse4BitKernel(B, B2, args.ranges_kc))) {
+              MMQuantA& qa =
+                  args.env.per_cluster[args.options.cluster_idx].quant_a;
+              MMKernel::QuantizeA<TB>(A, args, parallel, qa);
+              args.quant_a = &qa;
+            }
+          }
           DispatchOrder(args.order, [&](const auto& order) HWY_ATTR {
             Loop(order, parallel, A, B, B2, C, args);
           });
@@ -1849,8 +1947,7 @@ HWY_NOINLINE MMPerKey* MatMul(const MatPtrT<TA>& A, const MatPtrT<TB>& B,
 
   MMAutoTune<MMConfig>& tuner = per_key.autotune;
   if (HWY_LIKELY(tuner.Best())) {
-    const MMArgs args(env, M, K, N, A.Scale(), add, options, tuner,
-                      *tuner.Best());
+    MMArgs args(env, M, K, N, A.Scale(), add, options, tuner, *tuner.Best());
     MMLoops::Dispatch(A_view, B, B2, C_rows, args);
     return &per_key;
   }
@@ -1868,7 +1965,7 @@ HWY_NOINLINE MMPerKey* MatMul(const MatPtrT<TA>& A, const MatPtrT<TB>& B,
   }
 
   const MMConfig& cfg = tuner.NextConfig();
-  const MMArgs args(env, M, K, N, A.Scale(), add, options, tuner, cfg);
+  MMArgs args(env, M, K, N, A.Scale(), add, options, tuner, cfg);
 
   const uint64_t t0 = hwy::timer::Start();
   MMLoops::Dispatch(A_view, B, B2, C_rows, args);
@@ -1909,8 +2006,8 @@ HWY_NOINLINE MMPerKey* TwoMatMul(const MatPtrT<BF16>& A, const MatPtrT<TB>& B1,
   MMAutoTune<MMConfig>& tuner = per_key.autotune;
   if (HWY_LIKELY(tuner.Best())) {
     // Only A scale - B1/B2 may differ, and are passed separately.
-    const MMArgs args(env, M, K, N, A.Scale(),
-                      /*add=*/nullptr, options, tuner, *tuner.Best());
+    MMArgs args(env, M, K, N, A.Scale(), /*add=*/nullptr, options, tuner,
+                *tuner.Best());
     MMLoops::Dispatch(A_view, B1, &B2, C_rows, args);
     return &per_key;
   }
@@ -1931,8 +2028,7 @@ HWY_NOINLINE MMPerKey* TwoMatMul(const MatPtrT<BF16>& A, const MatPtrT<TB>& B1,
 
   const MMConfig& cfg = tuner.NextConfig();
   // Only A scale - B1/B2 may differ, and are passed separately.
-  const MMArgs args(env, M, K, N, A.Scale(), /*add=*/nullptr, options, tuner,
-                    cfg);
+  MMArgs args(env, M, K, N, A.Scale(), /*add=*/nullptr, options, tuner, cfg);
 
   const uint64_t t0 = hwy::timer::Start();
   MMLoops::Dispatch(A_view, B1, &B2, C_rows, args);
