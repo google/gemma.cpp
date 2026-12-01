@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <cfloat>  // FLT_MAX
 #include <vector>
 
 #include "compression/types.h"
@@ -392,6 +393,156 @@ class MMDecompress {
   }
 };  // MMDecompress
 
+// Unpacks 16 packed 4-bit bytes into 32 unsigned nibble bytes [lo[0..15],
+// hi[0..15]] in a 256-bit vector. Shifting 16-bit lanes by 4 before masking
+// with 0x0F extracts every byte's high nibble in both endiannesses and saves
+// an extra bitwise AND.
+template <class DU8>
+static HWY_INLINE HWY_ATTR hn::Vec<DU8> UnpackNibbles32(
+    const uint8_t* HWY_RESTRICT ptr, const DU8 du8,
+    const hn::Vec<DU8> mask_0f) {
+  const hn::Half<DU8> du8_16;
+  const hn::Repartition<uint16_t, decltype(du8_16)> du16_8;
+  const auto raw = hn::LoadU(du8_16, ptr);
+  const auto raw_hi =
+      hn::BitCast(du8_16, hn::ShiftRight<4>(hn::BitCast(du16_8, raw)));
+  return hn::And(hn::Combine(du8, raw_hi, raw), mask_0f);
+}
+
+// Format adapter traits for 32-element 4-bit block-quantized B streams.
+// Defined at namespace scope because GCC rejects explicit full template
+// specializations inside class MMKernel.
+template <typename TB>
+struct Block4Traits;
+
+template <>
+struct Block4Traits<Q4_0Stream> {
+  static constexpr size_t kBlockSize = Q4_0Stream::kBlockSize;
+  static constexpr size_t kBlockBytes = Q4_0Stream::kBlockBytes;
+  static constexpr float kPostScale = 1.0f;
+
+  template <class DI8>
+  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackConst(const DI8 di8) {
+    return hn::Set(di8, 8);
+  }
+
+  template <class DF4>
+  static HWY_INLINE HWY_ATTR hn::Vec<DF4> LoadScales4(
+      const DF4 df4, const uint8_t* HWY_RESTRICT blk0,
+      const uint8_t* HWY_RESTRICT blk1, const uint8_t* HWY_RESTRICT blk2,
+      const uint8_t* HWY_RESTRICT blk3) {
+    const hn::Repartition<hwy::bfloat16_t, DF4> dbf;
+    using VBF = hn::Vec<decltype(dbf)>;
+    using ScaleT = Q4_0Stream::ScaleT;
+    ScaleT sb0_bf, sb1_bf, sb2_bf, sb3_bf;
+    hwy::CopyBytes(blk0, &sb0_bf, sizeof(ScaleT));
+    hwy::CopyBytes(blk1, &sb1_bf, sizeof(ScaleT));
+    hwy::CopyBytes(blk2, &sb2_bf, sizeof(ScaleT));
+    hwy::CopyBytes(blk3, &sb3_bf, sizeof(ScaleT));
+    // Ordered (0, 2, 1, 3) to match TransposeReduce4 output lanes.
+    const VBF v_bf16 =
+        hn::Dup128VecFromValues(dbf, sb0_bf, sb2_bf, sb1_bf, sb3_bf, ScaleT(),
+                                ScaleT(), ScaleT(), ScaleT());
+    return hn::PromoteLowerTo(df4, v_bf16);
+  }
+
+  template <class DU8, class DI8 = hn::RebindToSigned<DU8>>
+  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackBlock32(
+      const uint8_t* HWY_RESTRICT blk, const DU8 du8, const DI8 di8,
+      const hn::Vec<DU8> mask_0f, const hn::Vec<DI8> offset_8) {
+    const auto nibs =
+        UnpackNibbles32(blk + sizeof(Q4_0Stream::ScaleT), du8, mask_0f);
+    return hn::Sub(hn::BitCast(di8, nibs), offset_8);
+  }
+
+  static HWY_INLINE HWY_ATTR void UnpackBlock16(
+      const uint8_t* HWY_RESTRICT blk, const hn::Full128<uint8_t> du8,
+      const hn::Full128<int8_t> di8,
+      const hn::Vec<hn::Full128<uint8_t>> mask_0f,
+      const hn::Vec<hn::Full128<int8_t>> offset_8,
+      hn::Vec<hn::Full128<int8_t>>& low, hn::Vec<hn::Full128<int8_t>>& high) {
+    const hn::Vec<hn::Full128<uint8_t>> raw =
+        hn::LoadU(du8, blk + sizeof(Q4_0Stream::ScaleT));
+    low = hn::Sub(hn::BitCast(di8, hn::And(raw, mask_0f)), offset_8);
+    high = hn::Sub(hn::BitCast(di8, hn::ShiftRight<4>(raw)), offset_8);
+  }
+};
+
+template <>
+struct Block4Traits<MxFp4Stream> {
+  static constexpr size_t kBlockSize = MxFp4Stream::kBlockSize;
+  static constexpr size_t kBlockBytes = MxFp4Stream::kBlockBytes;
+  static_assert(sizeof(MxFp4Stream) == kBlockBytes);
+  static_assert(kMaxKC % kBlockSize == 0);
+  // Pre-attenuate E8M0 block scales by 2^-23 in LoadScales4 so accumulating
+  // across up to kMaxKC / kBlockSize = 192 blocks at e8m0 = 254 (2^127) and
+  // max |dot_f| = 32 * 127 * 12 = 48768 stays <= 1.90e38 < FLT_MAX, while
+  // e8m0 = 1 (2^-126 -> 2^-149) stays exact in IEEE-754 float. Compensate here
+  // by 0.5f * 2^23 = 2^22 (including the 0.5f factor for the 2 * E2M1 LUT).
+  static constexpr float kPreScale = 1.1920928955078125e-7f;  // 2^-23
+  static constexpr float kPostScale = 4194304.0f;             // 0.5 * 2^23
+  static_assert(static_cast<double>(kMaxKC / kBlockSize) *
+                        (static_cast<double>(kBlockSize) * 127.0 * 12.0) *
+                        (1.7014118346046923e38 *
+                         static_cast<double>(kPreScale)) <
+                    static_cast<double>(FLT_MAX),
+                "kPreScale must prevent sum_r overflow across kMaxKC blocks");
+  static_assert(static_cast<double>(kPreScale) *
+                    static_cast<double>(kPostScale) ==
+                0.5);
+
+  template <class DI8>
+  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackConst(const DI8 di8) {
+    HWY_ALIGN static constexpr int8_t kLut2xE2M1[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+    };
+    return hn::LoadDup128(di8, kLut2xE2M1);
+  }
+
+  template <class DF4>
+  static HWY_INLINE HWY_ATTR hn::Vec<DF4> LoadScales4(
+      const DF4 df4, const uint8_t* HWY_RESTRICT blk0,
+      const uint8_t* HWY_RESTRICT blk1, const uint8_t* HWY_RESTRICT blk2,
+      const uint8_t* HWY_RESTRICT blk3) {
+    const hn::RebindToSigned<DF4> di32;
+    using VI32 = hn::Vec<decltype(di32)>;
+    using MI32 = hn::Mask<decltype(di32)>;
+    // Ordered (0, 2, 1, 3) to match TransposeReduce4 output lanes.
+    const VI32 v_e = hn::Dup128VecFromValues(
+        di32, static_cast<int32_t>(blk0[0]), static_cast<int32_t>(blk2[0]),
+        static_cast<int32_t>(blk1[0]), static_cast<int32_t>(blk3[0]));
+    // E8M0 codes 0 and 0xFF map to 0.0f (matching MxFp4Codec); codes
+    // [1, 254] map to IEEE-754 2^(e - 127) via (e << 23).
+    const MI32 valid =
+        hn::And(hn::Gt(v_e, hn::Zero(di32)), hn::Lt(v_e, hn::Set(di32, 0xFF)));
+    const VI32 bits = hn::IfThenElseZero(valid, hn::ShiftLeft<23>(v_e));
+    return hn::Mul(hn::BitCast(df4, bits), hn::Set(df4, kPreScale));
+  }
+
+  template <class DU8, class DI8 = hn::RebindToSigned<DU8>>
+  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackBlock32(
+      const uint8_t* HWY_RESTRICT blk, const DU8 du8, const DI8 di8,
+      const hn::Vec<DU8> mask_0f, const hn::Vec<DI8> lut_2x_e2m1) {
+    const auto nibs =
+        UnpackNibbles32(blk + sizeof(MxFp4Stream::ScaleT), du8, mask_0f);
+    return hn::TableLookupBytes(lut_2x_e2m1, hn::BitCast(di8, nibs));
+  }
+
+  static HWY_INLINE HWY_ATTR void UnpackBlock16(
+      const uint8_t* HWY_RESTRICT blk, const hn::Full128<uint8_t> du8,
+      const hn::Full128<int8_t> di8,
+      const hn::Vec<hn::Full128<uint8_t>> mask_0f,
+      const hn::Vec<hn::Full128<int8_t>> lut_2x_e2m1,
+      hn::Vec<hn::Full128<int8_t>>& low, hn::Vec<hn::Full128<int8_t>>& high) {
+    const hn::Vec<hn::Full128<uint8_t>> raw =
+        hn::LoadU(du8, blk + sizeof(MxFp4Stream::ScaleT));
+    low = hn::TableLookupBytes(lut_2x_e2m1,
+                               hn::BitCast(di8, hn::And(raw, mask_0f)));
+    high = hn::TableLookupBytes(lut_2x_e2m1,
+                                hn::BitCast(di8, hn::ShiftRight<4>(raw)));
+  }
+};
+
 // Stateless, wraps member functions. Contains the innermost 2-4 loops.
 class MMKernel {
  public:
@@ -403,16 +554,15 @@ class MMKernel {
                      const IndexRange& range_mc, const IndexRange& range_kc,
                      const IndexRange& range_nc, const MMArgs& args,
                      Tag out_tag, CView C_MC_NC) {
-    if constexpr (IsQ4_0Stream<TB>()) {
-      // Fast path: direct INT8 x INT4 quantized dot-product kernel for small M
-      // (e.g. token generation) with block-aligned K and row strides.
-      // If unaligned or M > 4 (e.g. prefill), falls through to the generic
-      // fallback path below (on-the-fly decompress of B to BF16 + BF16 matmul).
-      if (HWY_LIKELY(range_mc.Num() <= 4 &&
-                     range_kc.begin() % Q4_0Stream::kBlockSize == 0 &&
-                     B.Stride() % Q4_0Stream::kBlockSize == 0)) {
-        B3A2C0_Q4_0(A, B, range_mc, range_kc, range_nc, args, out_tag,
-                    C_MC_NC);
+    if constexpr (IsQ4_0Stream<TB>() || IsMxFp4Stream<TB>()) {
+      // Fast path: direct INT8 x 4-bit quantized dot-product kernel for small
+      // mc tiles (<= 4) with block-aligned K and row strides. Gate on
+      // TaskSize() rather than range_mc.Num() so remainder tiles of larger mc
+      // never mix fast and generic paths within a single MatMul call.
+      if (HWY_LIKELY(args.ranges_mc.TaskSize() <= 4 &&
+                     range_kc.begin() % TB::kBlockSize == 0 &&
+                     B.Stride() % TB::kBlockSize == 0)) {
+        B3A2C0_4Bit(A, B, range_mc, range_kc, range_nc, args, out_tag, C_MC_NC);
         return;
       }
     }
@@ -797,144 +947,139 @@ class MMKernel {
     HWY_DASSERT(imc == mc);
   }
 
-  static HWY_INLINE HWY_ATTR void UnpackBlockQ4_0(
-      const uint8_t* HWY_RESTRICT blk, const hn::Full128<uint8_t> du8,
-      const hn::Full128<int8_t> di8,
-      const hn::Vec<hn::Full128<uint8_t>> mask_0f,
-      const hn::Vec<hn::Full128<int8_t>> offset_8,
-      hn::Vec<hn::Full128<int8_t>>& low,
-      hn::Vec<hn::Full128<int8_t>>& high) {
-    const auto raw = hn::LoadU(du8, blk + sizeof(Q4_0Stream::ScaleT));
-    low = hn::Sub(hn::BitCast(di8, hn::And(raw, mask_0f)), offset_8);
-    high = hn::Sub(hn::BitCast(di8, hn::ShiftRight<4>(raw)), offset_8);
-  }
-
   static HWY_INLINE HWY_ATTR float QuantizeActivationRow(
       const BF16* HWY_RESTRICT ar, size_t kc, size_t num_blocks,
       int8_t* HWY_RESTRICT q_a_row) {
+    static constexpr size_t kBlockSize = 32;
     const hn::CappedTag<hwy::bfloat16_t, 16> dbf;
     const hn::Repartition<float, decltype(dbf)> df;
     const hn::Repartition<int32_t, decltype(dbf)> di32;
     const hn::Repartition<int16_t, decltype(dbf)> di16;
     const hn::Repartition<int8_t, decltype(dbf)> di8;
-    const size_t N_bf = hn::Lanes(dbf);
+    using VBF = hn::Vec<decltype(dbf)>;
+    using VF = hn::Vec<decltype(df)>;
+    using VI32 = hn::Vec<decltype(di32)>;
+    using VI16 = hn::Vec<decltype(di16)>;
+    HWY_LANES_CONSTEXPR const size_t N_bf = hn::Lanes(dbf);
+    HWY_LANES_CONSTEXPR const size_t N_i8 = hn::Lanes(di8);
+    HWY_DASSERT(N_i8 == 2 * N_bf);
 
-    auto v_max = hn::Zero(df);
+    VF v_max = hn::Zero(df);
     size_t k = 0;
     for (; k + N_bf <= kc; k += N_bf) {
-      const auto bf = hn::LoadU(dbf, ar + k);
-      const auto f0 = hn::PromoteLowerTo(df, bf);
-      const auto f1 = hn::PromoteUpperTo(df, bf);
+      const VBF bf = hn::LoadU(dbf, ar + k);
+      const VF f0 = hn::PromoteLowerTo(df, bf);
+      const VF f1 = hn::PromoteUpperTo(df, bf);
       v_max = hn::Max(v_max, hn::Max(hn::Abs(f0), hn::Abs(f1)));
     }
     if (HWY_UNLIKELY(k < kc)) {
-      const auto bf = hn::LoadN(dbf, ar + k, kc - k);
-      const auto f0 = hn::PromoteLowerTo(df, bf);
-      const auto f1 = hn::PromoteUpperTo(df, bf);
+      const VBF bf = hn::LoadN(dbf, ar + k, kc - k);
+      const VF f0 = hn::PromoteLowerTo(df, bf);
+      const VF f1 = hn::PromoteUpperTo(df, bf);
       v_max = hn::Max(v_max, hn::Max(hn::Abs(f0), hn::Abs(f1)));
     }
     const float max_abs = hn::ReduceMax(df, v_max);
 
-    static constexpr size_t kBlockSize = Q4_0Stream::kBlockSize;
     if (HWY_UNLIKELY(max_abs == 0.0f)) {
       hwy::ZeroBytes(q_a_row, num_blocks * kBlockSize);
       return 0.0f;
     }
 
-    const float sa = max_abs / 127.0f;
-    const auto vinv_scale = hn::Set(df, 127.0f / max_abs);
+    // Pre-scale tiny inputs (e.g. BF16 min normal 2^-126) by 2^24 so
+    // 127 / (max_abs * pre_scale) never overflows float to +Inf.
+    const bool tiny = HWY_UNLIKELY(max_abs < 1e-35f);
+    const float pre_scale = tiny ? 16777216.0f : 1.0f;
+    const VF vpre = hn::Set(df, pre_scale);
+    const VF vinv_scale = hn::Set(df, 127.0f / (max_abs * pre_scale));
+    auto quantize_block = [&](const BF16* HWY_RESTRICT ab,
+                              int8_t* HWY_RESTRICT qb) HWY_ATTR {
+      for (size_t i = 0; i < kBlockSize; i += N_i8) {
+        const VBF bf0 = hn::LoadU(dbf, ab + i);
+        const VBF bf1 = hn::LoadU(dbf, ab + i + N_bf);
 
-    for (size_t b = 0; b < num_blocks; ++b) {
-      const size_t block_len = HWY_MIN(kc - b * kBlockSize, kBlockSize);
-      const BF16* HWY_RESTRICT ab = ar + b * kBlockSize;
-      int8_t* HWY_RESTRICT qb = q_a_row + b * kBlockSize;
-      if (HWY_LIKELY(block_len == kBlockSize)) {
-        for (size_t i = 0; i < kBlockSize; i += hn::Lanes(di8)) {
-          const auto bf0 = hn::LoadU(dbf, ab + i);
-          const auto bf1 = hn::LoadU(dbf, ab + i + N_bf);
-
-          const auto f0 = hn::PromoteLowerTo(df, bf0);
-          const auto f1 = hn::PromoteUpperTo(df, bf0);
-          const auto f2 = hn::PromoteLowerTo(df, bf1);
-          const auto f3 = hn::PromoteUpperTo(df, bf1);
-
-          const auto i0 = hn::NearestInt(hn::Mul(f0, vinv_scale));
-          const auto i1 = hn::NearestInt(hn::Mul(f1, vinv_scale));
-          const auto i2 = hn::NearestInt(hn::Mul(f2, vinv_scale));
-          const auto i3 = hn::NearestInt(hn::Mul(f3, vinv_scale));
-
-          const auto p16_0 = hn::OrderedDemote2To(di16, i0, i1);
-          const auto p16_1 = hn::OrderedDemote2To(di16, i2, i3);
-
-          hn::StoreU(hn::OrderedDemote2To(di8, p16_0, p16_1), di8, qb + i);
+        VF f0 = hn::PromoteLowerTo(df, bf0);
+        VF f1 = hn::PromoteUpperTo(df, bf0);
+        VF f2 = hn::PromoteLowerTo(df, bf1);
+        VF f3 = hn::PromoteUpperTo(df, bf1);
+        if (HWY_UNLIKELY(tiny)) {
+          f0 = hn::Mul(f0, vpre);
+          f1 = hn::Mul(f1, vpre);
+          f2 = hn::Mul(f2, vpre);
+          f3 = hn::Mul(f3, vpre);
         }
-      } else {
-        const float inv_scale = 127.0f / max_abs;
-        HWY_ALIGN int8_t temp[kBlockSize] = {};
-        for (size_t i = 0; i < block_len; ++i) {
-          const float v0 = hwy::F32FromBF16(ab[i]) * inv_scale;
-          temp[i] = static_cast<int8_t>(std::min(
-              127, std::max(-128, static_cast<int32_t>(std::round(v0)))));
-        }
-        memcpy(qb, temp, kBlockSize);
+
+        const VI32 i0 = hn::NearestInt(hn::Mul(f0, vinv_scale));
+        const VI32 i1 = hn::NearestInt(hn::Mul(f1, vinv_scale));
+        const VI32 i2 = hn::NearestInt(hn::Mul(f2, vinv_scale));
+        const VI32 i3 = hn::NearestInt(hn::Mul(f3, vinv_scale));
+
+        const VI16 p16_0 = hn::OrderedDemote2To(di16, i0, i1);
+        const VI16 p16_1 = hn::OrderedDemote2To(di16, i2, i3);
+
+        hn::StoreU(hn::OrderedDemote2To(di8, p16_0, p16_1), di8, qb + i);
       }
+    };
+
+    const size_t full_blocks = kc / kBlockSize;
+    for (size_t b = 0; b < full_blocks; ++b) {
+      const size_t block_ofs = b * kBlockSize;
+      quantize_block(ar + block_ofs, q_a_row + block_ofs);
     }
-    return sa;
+    const size_t rem_ofs = full_blocks * kBlockSize;
+    const size_t rem_len = kc - rem_ofs;
+    if (HWY_UNLIKELY(rem_len != 0)) {
+      HWY_DASSERT(full_blocks + 1 == num_blocks);
+      HWY_ALIGN BF16 padded[kBlockSize];
+      hwy::ZeroBytes(padded, sizeof(padded));
+      hwy::CopyBytes(ar + rem_ofs, padded, rem_len * sizeof(BF16));
+      quantize_block(padded, q_a_row + rem_ofs);
+    }
+    return max_abs;
   }
 
-  static HWY_INLINE HWY_ATTR hn::Vec<hn::Full128<float>> TransposeReduce4(
-      const hn::Full128<int32_t> di32, const hn::Full128<float> df,
-      const hn::Vec<hn::Full128<int32_t>> acc0,
-      const hn::Vec<hn::Full128<int32_t>> acc1,
-      const hn::Vec<hn::Full128<int32_t>> acc2,
-      const hn::Vec<hn::Full128<int32_t>> acc3) {
-    using VI32 = hn::Vec<decltype(di32)>;
+  template <class DI32, class DF4, class VI32 = hn::Vec<DI32>>
+  static HWY_INLINE HWY_ATTR hn::Vec<DF4> TransposeReduce4(
+      const DI32 di32, const DF4 df4, const VI32 acc0, const VI32 acc1,
+      const VI32 acc2, const VI32 acc3) {
     const VI32 ab_sum = hn::Add(hn::InterleaveLower(di32, acc0, acc1),
                                 hn::InterleaveUpper(di32, acc0, acc1));
     const VI32 cd_sum = hn::Add(hn::InterleaveLower(di32, acc2, acc3),
                                 hn::InterleaveUpper(di32, acc2, acc3));
     const VI32 acbd_sum = hn::Add(hn::InterleaveLower(di32, ab_sum, cd_sum),
                                   hn::InterleaveUpper(di32, ab_sum, cd_sum));
-    return hn::ConvertTo(df, acbd_sum);
+    if constexpr (hn::MaxLanes(di32) == 8) {
+      const hn::Half<DI32> di32_4;
+      const auto sum4 = hn::Add(hn::LowerHalf(di32_4, acbd_sum),
+                                hn::UpperHalf(di32_4, acbd_sum));
+      return hn::ConvertTo(df4, sum4);
+    } else {
+      return hn::ConvertTo(df4, acbd_sum);
+    }
   }
 
-  template <size_t kRowsAC, class Tag, class CView>
-  static HWY_INLINE HWY_ATTR void LoopKC_Q4_0(
-      const StridedViewBF A_view, const MatPtrT<Q4_0Stream>& B,
-      const PackedSpan<const Q4_0Stream>& B_span, size_t imc, size_t kc,
-      size_t num_blocks, size_t col0, const IndexRange& range_nc,
-      const float scale, const float* HWY_RESTRICT add, Tag tag,
-      CView C_MC_NC) {
-    static constexpr size_t kBlockSize = Q4_0Stream::kBlockSize;
-    static constexpr size_t kBlockBytes = Q4_0Stream::kBlockBytes;
-    using ScaleT = Q4_0Stream::ScaleT;
+  template <size_t kRowsAC, typename TB, class DU8, class DF4, class Tag,
+            class CView>
+  static HWY_INLINE HWY_ATTR void LoopKC_4BitCols(
+      const DU8 du8, const DF4 df4, const int8_t (*q_a)[kMaxKC],
+      const float (&scale_a)[kRowsAC], const bool (&split_post_scale)[kRowsAC],
+      const uint8_t* HWY_RESTRICT B_base, size_t b_stride, size_t num_blocks,
+      size_t col0, const IndexRange& range_nc, const float scale,
+      const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
+    using Traits = Block4Traits<TB>;
+    static constexpr size_t kBlockSize = Traits::kBlockSize;
+    static constexpr size_t kBlockBytes = Traits::kBlockBytes;
+    static constexpr bool kWide32 = (hn::MaxLanes(du8) == 32);
 
-    HWY_DASSERT(num_blocks <= kMaxKC / kBlockSize);
+    const hn::RebindToSigned<DU8> di8;
+    const hn::Repartition<int32_t, DU8> di32;
 
-    const hn::Full128<uint8_t> du8;
-    const hn::Full128<int8_t> di8;
-    const hn::Full128<hwy::bfloat16_t> dbf;
-    const hn::Full128<int32_t> di32;
-    const hn::Full128<float> df;
-
-    using VU8 = hn::Vec<decltype(du8)>;
+    using VU8 = hn::Vec<DU8>;
     using VI8 = hn::Vec<decltype(di8)>;
-    using VBF = hn::Vec<decltype(dbf)>;
     using VI32 = hn::Vec<decltype(di32)>;
-    using VF = hn::Vec<decltype(df)>;
-
-    float scale_a[kRowsAC];
-    HWY_ALIGN int8_t q_a[kRowsAC][kMaxKC];
-    for (size_t r = 0; r < kRowsAC; ++r) {
-      scale_a[r] = QuantizeActivationRow(A_view.Row(imc + r), kc, num_blocks,
-                                         q_a[r]);
-    }
+    using VF4 = hn::Vec<DF4>;
 
     const VU8 mask_0f = hn::Set(du8, 0x0F);
-    const VI8 offset_8 = hn::Set(di8, 8);
-
-    const uint8_t* HWY_RESTRICT B_base = &B_span.ptr->byte;
-    const size_t b_stride = B.Stride();
+    const VI8 unpack_const = Traits::UnpackConst(di8);
 
     for (size_t inc = 0; inc < range_nc.Num(); inc += kNR) {
       const size_t row_b = range_nc.begin() + inc;
@@ -950,10 +1095,10 @@ class MMKernel {
       const uint8_t* ptr_b3 =
           B_base + ((row_b + 3) * b_stride + col0) / kBlockSize * kBlockBytes;
 
-      VF sum0 = hn::Zero(df);
-      VF sum1 = hn::Zero(df);
-      VF sum2 = hn::Zero(df);
-      VF sum3 = hn::Zero(df);
+      VF4 sum0 = hn::Zero(df4);
+      VF4 sum1 = hn::Zero(df4);
+      VF4 sum2 = hn::Zero(df4);
+      VF4 sum3 = hn::Zero(df4);
 
       for (size_t b = 0; b < num_blocks; ++b) {
         hwy::Prefetch(ptr_b0 + (b + 4) * kBlockBytes);
@@ -966,70 +1111,101 @@ class MMKernel {
         const uint8_t* blk2 = ptr_b2 + b * kBlockBytes;
         const uint8_t* blk3 = ptr_b3 + b * kBlockBytes;
 
-        hwy::bfloat16_t sb0_bf, sb1_bf, sb2_bf, sb3_bf;
-        hwy::CopyBytes(blk0, &sb0_bf, sizeof(ScaleT));
-        hwy::CopyBytes(blk1, &sb1_bf, sizeof(ScaleT));
-        hwy::CopyBytes(blk2, &sb2_bf, sizeof(ScaleT));
-        hwy::CopyBytes(blk3, &sb3_bf, sizeof(ScaleT));
+        const VF4 v_sb = Traits::LoadScales4(df4, blk0, blk1, blk2, blk3);
 
-        const VBF v_bf16 = hn::Dup128VecFromValues(
-            dbf, sb0_bf, sb2_bf, sb1_bf, sb3_bf, hwy::bfloat16_t(),
-            hwy::bfloat16_t(), hwy::bfloat16_t(), hwy::bfloat16_t());
-        const VF v_sb = hn::PromoteLowerTo(df, v_bf16);
+        if constexpr (kWide32) {
+          const VI8 b0 =
+              Traits::UnpackBlock32(blk0, du8, di8, mask_0f, unpack_const);
+          const VI8 b1 =
+              Traits::UnpackBlock32(blk1, du8, di8, mask_0f, unpack_const);
+          const VI8 b2 =
+              Traits::UnpackBlock32(blk2, du8, di8, mask_0f, unpack_const);
+          const VI8 b3 =
+              Traits::UnpackBlock32(blk3, du8, di8, mask_0f, unpack_const);
 
-        VI8 b0_low, b0_high;
-        VI8 b1_low, b1_high;
-        VI8 b2_low, b2_high;
-        VI8 b3_low, b3_high;
-        UnpackBlockQ4_0(blk0, du8, di8, mask_0f, offset_8, b0_low, b0_high);
-        UnpackBlockQ4_0(blk1, du8, di8, mask_0f, offset_8, b1_low, b1_high);
-        UnpackBlockQ4_0(blk2, du8, di8, mask_0f, offset_8, b2_low, b2_high);
-        UnpackBlockQ4_0(blk3, du8, di8, mask_0f, offset_8, b3_low, b3_high);
+          auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
+            if (scale_a[r] == 0.0f) return;
 
-        auto accumulate_row = [&](size_t r, VF& sum_r) HWY_ATTR {
-          if (scale_a[r] == 0.0f) return;
+            const VI8 a = hn::Load(di8, q_a[r] + b * kBlockSize);
+            const VI32 zero = hn::Zero(di32);
+            const VI32 acc0 = hn::SumOfMulQuadAccumulate(di32, b0, a, zero);
+            const VI32 acc1 = hn::SumOfMulQuadAccumulate(di32, b1, a, zero);
+            const VI32 acc2 = hn::SumOfMulQuadAccumulate(di32, b2, a, zero);
+            const VI32 acc3 = hn::SumOfMulQuadAccumulate(di32, b3, a, zero);
 
-          const VI8 a_low = hn::Load(di8, q_a[r] + b * kBlockSize);
-          const VI8 a_high =
-              hn::Load(di8, q_a[r] + b * kBlockSize + kBlockSize / 2);
+            const VF4 dot_f =
+                TransposeReduce4(di32, df4, acc0, acc1, acc2, acc3);
+            sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
+          };
 
-          const VI32 zero = hn::Zero(di32);
-          const VI32 low0 =
-              hn::SumOfMulQuadAccumulate(di32, b0_low, a_low, zero);
-          const VI32 low1 =
-              hn::SumOfMulQuadAccumulate(di32, b1_low, a_low, zero);
-          const VI32 low2 =
-              hn::SumOfMulQuadAccumulate(di32, b2_low, a_low, zero);
-          const VI32 low3 =
-              hn::SumOfMulQuadAccumulate(di32, b3_low, a_low, zero);
+          accumulate_row(0, sum0);
+          if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
+          if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
+          if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+        } else {
+          VI8 b0_low, b0_high;
+          VI8 b1_low, b1_high;
+          VI8 b2_low, b2_high;
+          VI8 b3_low, b3_high;
+          Traits::UnpackBlock16(blk0, du8, di8, mask_0f, unpack_const, b0_low,
+                                b0_high);
+          Traits::UnpackBlock16(blk1, du8, di8, mask_0f, unpack_const, b1_low,
+                                b1_high);
+          Traits::UnpackBlock16(blk2, du8, di8, mask_0f, unpack_const, b2_low,
+                                b2_high);
+          Traits::UnpackBlock16(blk3, du8, di8, mask_0f, unpack_const, b3_low,
+                                b3_high);
 
-          const VI32 acc0 =
-              hn::SumOfMulQuadAccumulate(di32, b0_high, a_high, low0);
-          const VI32 acc1 =
-              hn::SumOfMulQuadAccumulate(di32, b1_high, a_high, low1);
-          const VI32 acc2 =
-              hn::SumOfMulQuadAccumulate(di32, b2_high, a_high, low2);
-          const VI32 acc3 =
-              hn::SumOfMulQuadAccumulate(di32, b3_high, a_high, low3);
+          auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
+            if (scale_a[r] == 0.0f) return;
 
-          const VF dot_f =
-              TransposeReduce4(di32, df, acc0, acc1, acc2, acc3);
-          sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
-        };
+            const VI8 a_low = hn::Load(di8, q_a[r] + b * kBlockSize);
+            const VI8 a_high =
+                hn::Load(di8, q_a[r] + b * kBlockSize + kBlockSize / 2);
 
-        accumulate_row(0, sum0);
-        if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
-        if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
-        if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+            const VI32 zero = hn::Zero(di32);
+            const VI32 low0 =
+                hn::SumOfMulQuadAccumulate(di32, b0_low, a_low, zero);
+            const VI32 low1 =
+                hn::SumOfMulQuadAccumulate(di32, b1_low, a_low, zero);
+            const VI32 low2 =
+                hn::SumOfMulQuadAccumulate(di32, b2_low, a_low, zero);
+            const VI32 low3 =
+                hn::SumOfMulQuadAccumulate(di32, b3_low, a_low, zero);
+
+            const VI32 acc0 =
+                hn::SumOfMulQuadAccumulate(di32, b0_high, a_high, low0);
+            const VI32 acc1 =
+                hn::SumOfMulQuadAccumulate(di32, b1_high, a_high, low1);
+            const VI32 acc2 =
+                hn::SumOfMulQuadAccumulate(di32, b2_high, a_high, low2);
+            const VI32 acc3 =
+                hn::SumOfMulQuadAccumulate(di32, b3_high, a_high, low3);
+
+            const VF4 dot_f =
+                TransposeReduce4(di32, df4, acc0, acc1, acc2, acc3);
+            sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
+          };
+
+          accumulate_row(0, sum0);
+          if constexpr (kRowsAC > 1) accumulate_row(1, sum1);
+          if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
+          if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
+        }
       }
 
-      auto finish_row = [&](size_t r, VF s) HWY_ATTR {
-        const VF s_scaled = hn::Mul(s, hn::Set(df, scale_a[r]));
+      auto finish_row = [&](size_t r, VF4 s) HWY_ATTR {
+        VF4 s_scaled = hn::Mul(s, hn::Set(df4, scale_a[r]));
+        if constexpr (Traits::kPostScale != 1.0f) {
+          if (HWY_UNLIKELY(split_post_scale[r])) {
+            s_scaled = hn::Mul(s_scaled, hn::Set(df4, Traits::kPostScale));
+          }
+        }
         const float s0 = hn::GetLane(s_scaled);
         const float s2 = hn::ExtractLane(s_scaled, 1);
         const float s1 = hn::ExtractLane(s_scaled, 2);
         const float s3 = hn::ExtractLane(s_scaled, 3);
-        return hn::Dup128VecFromValues(df, s0, s1, s2, s3);
+        return hn::Dup128VecFromValues(df4, s0, s1, s2, s3);
       };
 
       sum0 = finish_row(0, sum0);
@@ -1038,83 +1214,103 @@ class MMKernel {
       if constexpr (kRowsAC > 3) sum3 = finish_row(3, sum3);
 
       MMStoreHorizontalSumsIntoC<kRowsAC> horz;
-      horz.Store(df, sum0, sum1, sum2, sum3, scale, add_row, imc, tag,
+      horz.Store(df4, sum0, sum1, sum2, sum3, scale, add_row, /*imc=*/0, tag,
                  C_MC_NR);
     }
   }
 
-  template <class Tag, class CView>
-  static HWY_INLINE HWY_ATTR void A2C0_Q4_0(
-      const StridedViewBF A_view, const MatPtrT<Q4_0Stream>& B,
-      const PackedSpan<const Q4_0Stream>& B_span, size_t mr,
-      const IndexRange& range_mc, size_t kc, size_t num_blocks, size_t col0,
-      const IndexRange& range_nc, const float scale,
+  template <size_t kRowsAC, typename TB, class Tag, class CView>
+  static HWY_INLINE HWY_ATTR void LoopKC_4Bit(
+      const StridedViewBF A_view, const MatPtrT<TB>& B,
+      const PackedSpan<const TB>& B_span, size_t kc, size_t num_blocks,
+      size_t col0, const IndexRange& range_nc, const float scale,
       const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
-    const size_t mc = range_mc.Num();
-    size_t imc = 0;
+    using Traits = Block4Traits<TB>;
+    static constexpr size_t kBlockSize = Traits::kBlockSize;
 
-    if (HWY_UNLIKELY(mr == 1)) {
-      for (; imc < mc; ++imc) {
-        LoopKC_Q4_0<1>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                       scale, add, tag, C_MC_NC);
+    HWY_DASSERT(kRowsAC <= kMaxMR);
+    HWY_DASSERT(num_blocks <= kMaxKC / kBlockSize);
+    HWY_DASSERT(range_nc.Num() % kNR == 0);
+    HWY_DASSERT(col0 % kBlockSize == 0 && B.Stride() % kBlockSize == 0);
+
+    float scale_a[kRowsAC];
+    bool split_post_scale[kRowsAC];
+    HWY_ALIGN int8_t q_a[kRowsAC][kMaxKC];
+    for (size_t r = 0; r < kRowsAC; ++r) {
+      const float max_abs =
+          QuantizeActivationRow(A_view.Row(r), kc, num_blocks, q_a[r]);
+      if constexpr (Traits::kPostScale != 1.0f) {
+        // Multiply by kPostScale before / 127 when safe so tiny BF16 inputs
+        // (e.g. 2^-126) avoid subnormal rounding/FTZ, while huge finite inputs
+        // (> 1e30) split the multiplies so max_abs * kPostScale cannot overflow
+        // to +Inf (which would turn 0 * Inf into NaN).
+        split_post_scale[r] = HWY_UNLIKELY(max_abs > 1e30f);
+        scale_a[r] = split_post_scale[r]
+                         ? (max_abs / 127.0f)
+                         : ((max_abs * Traits::kPostScale) / 127.0f);
+      } else {
+        split_post_scale[r] = false;
+        scale_a[r] = max_abs / 127.0f;
       }
-      return;
     }
 
-    if (HWY_UNLIKELY(mr == 2)) {
-      if (HWY_LIKELY(mc >= 2)) {
-        for (; imc <= mc - 2; imc += 2) {
-          LoopKC_Q4_0<2>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                         scale, add, tag, C_MC_NC);
-        }
-      }
-      if (HWY_UNLIKELY(imc != mc)) {
-        LoopKC_Q4_0<1>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                       scale, add, tag, C_MC_NC);
-      }
-      return;
-    }
+    const uint8_t* HWY_RESTRICT B_base =
+        reinterpret_cast<const uint8_t*>(B_span.ptr);
+    const size_t b_stride = B.Stride();
 
-    HWY_DASSERT(mr == 4);
-    if (HWY_LIKELY(mc >= 4)) {
-      for (; imc <= mc - 4; imc += 4) {
-        LoopKC_Q4_0<4>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                       scale, add, tag, C_MC_NC);
+    const hn::CappedTag<uint8_t, 32> du8;
+    if constexpr (hn::MaxLanes(du8) == 32) {
+      if (HWY_LIKELY(hn::Lanes(du8) == 32)) {
+        const hn::Rebind<float,
+                         hn::Half<hn::Repartition<int32_t, decltype(du8)>>>
+            df4;
+        LoopKC_4BitCols<kRowsAC, TB>(du8, df4, q_a, scale_a, split_post_scale,
+                                     B_base, b_stride, num_blocks, col0,
+                                     range_nc, scale, add, tag, C_MC_NC);
+        return;
       }
     }
-    const size_t remainder_mc = mc - imc;
-    HWY_DASSERT(remainder_mc < 4);
-    if (HWY_UNLIKELY(remainder_mc & 2)) {
-      LoopKC_Q4_0<2>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                     scale, add, tag, C_MC_NC);
-      imc += 2;
-    }
-    if (HWY_UNLIKELY(remainder_mc & 1)) {
-      LoopKC_Q4_0<1>(A_view, B, B_span, imc, kc, num_blocks, col0, range_nc,
-                     scale, add, tag, C_MC_NC);
-      imc += 1;
-    }
-    HWY_DASSERT(imc == mc);
+    const hn::Full128<uint8_t> du8_16;
+    const hn::Full128<float> df4_16;
+    LoopKC_4BitCols<kRowsAC, TB>(du8_16, df4_16, q_a, scale_a, split_post_scale,
+                                 B_base, b_stride, num_blocks, col0, range_nc,
+                                 scale, add, tag, C_MC_NC);
   }
 
-  template <typename Tag, class CView>
-  static HWY_ATTR void B3A2C0_Q4_0(const StridedViewBF A,
-                          const MatPtrT<Q4_0Stream>& B,
-                          const IndexRange& range_mc,
-                          const IndexRange& range_kc,
-                          const IndexRange& range_nc,
-                          const MMArgs& args,
-                          Tag out_tag,
-                          CView C_MC_NC) {
+  // HWY_NOINLINE keeps q_a off B3A2C0's 50 KiB B_storage stack frame.
+  template <typename TB, typename Tag, class CView>
+  static HWY_NOINLINE HWY_ATTR void B3A2C0_4Bit(
+      const StridedViewBF A, const MatPtrT<TB>& B, const IndexRange& range_mc,
+      const IndexRange& range_kc, const IndexRange& range_nc,
+      const MMArgs& args, Tag out_tag, CView C_MC_NC) {
+    HWY_DASSERT(range_mc.Num() >= 1 && range_mc.Num() <= kMaxMR);
     const size_t kc = range_kc.Num();
-    const size_t num_blocks = hwy::DivCeil(kc, 32);
+    const size_t num_blocks = hwy::DivCeil(kc, TB::kBlockSize);
     const StridedViewBF A_view = A.View(range_mc.begin(), range_kc.begin(), kc);
-    const PackedSpan<const Q4_0Stream> B_span = B.PaddedSpan();
+    const PackedSpan<const TB> B_span = B.PaddedSpan();
     const size_t col0 = range_kc.begin();
     const float scale = args.scale_A * B.Scale();
 
-    A2C0_Q4_0(A_view, B, B_span, args.mr, range_mc, kc, num_blocks, col0,
-              range_nc, scale, args.add, out_tag, C_MC_NC);
+    switch (range_mc.Num()) {
+      case 1:
+        LoopKC_4Bit<1>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
+                       args.add, out_tag, C_MC_NC);
+        break;
+      case 2:
+        LoopKC_4Bit<2>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
+                       args.add, out_tag, C_MC_NC);
+        break;
+      case 3:
+        LoopKC_4Bit<3>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
+                       args.add, out_tag, C_MC_NC);
+        break;
+      case 4:
+        LoopKC_4Bit<4>(A_view, B, B_span, kc, num_blocks, col0, range_nc, scale,
+                       args.add, out_tag, C_MC_NC);
+        break;
+      default:
+        HWY_UNREACHABLE;
+    }
   }
 };
 
