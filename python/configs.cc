@@ -117,6 +117,7 @@ PYBIND11_MODULE(configs, py_module) {
       .value("GEMMA4_E4B", gcpp::Model::GEMMA4_E4B)
       .value("GEMMA4_E4B_LM", gcpp::Model::GEMMA4_E4B_LM)
       .value("EMBEDDING_GEMMA2_LM", gcpp::Model::EMBEDDING_GEMMA2_LM)
+      .value("EMBEDDING_GEMMA2", gcpp::Model::EMBEDDING_GEMMA2)
       // Insert new models above this line.
       ;  // NOLINT
 

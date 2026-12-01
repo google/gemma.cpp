@@ -561,13 +561,7 @@ static ModelConfig ConfigGemma4_2B_LM() {
   return config;
 }
 
-static ModelConfig ConfigGemma4_2B() {
-  ModelConfig config = ConfigGemma4_2B_LM();
-  config.display_name = "Gemma4_2B";
-  config.model = Model::GEMMA4_2B;
-  config.wrapping = PromptWrapping::GEMMA_IT;
-  config.use_global_timescale = true;
-
+static void AddGemma4VitConfig(ModelConfig& config) {
   config.vit_config.model_dim = 768;
   config.vit_config.patch_width = 16;
   config.vit_config.seq_len = 2520;
@@ -585,6 +579,15 @@ static ModelConfig ConfigGemma4_2B() {
   vit_layer.post_norm = PostNormType::Scale;
 
   config.vit_config.layer_configs = {16, vit_layer};
+}
+
+static ModelConfig ConfigGemma4_2B() {
+  ModelConfig config = ConfigGemma4_2B_LM();
+  config.display_name = "Gemma4_2B";
+  config.model = Model::GEMMA4_2B;
+  config.wrapping = PromptWrapping::GEMMA_IT;
+  config.use_global_timescale = true;
+  AddGemma4VitConfig(config);
   return config;
 }
 
@@ -647,24 +650,7 @@ static ModelConfig ConfigGemma4_E4B() {
   config.model = Model::GEMMA4_E4B;
   config.wrapping = PromptWrapping::GEMMA_IT;
   config.use_global_timescale = true;
-
-  config.vit_config.model_dim = 768;
-  config.vit_config.patch_width = 16;
-  config.vit_config.seq_len = 2520;
-  config.vit_config.pool_dim = 3;
-  config.vit_config.image_size = 896;
-
-  LayerConfig vit_layer;
-  vit_layer.model_dim = 768;
-  vit_layer.ff_hidden_dim = 3072;
-  vit_layer.heads = 12;
-  vit_layer.kv_heads = 12;
-  vit_layer.qkv_dim = 64;
-  vit_layer.type = LayerAttentionType::kVitGemma4;
-  vit_layer.use_qk_norm = true;
-  vit_layer.post_norm = PostNormType::Scale;
-
-  config.vit_config.layer_configs = {16, vit_layer};
+  AddGemma4VitConfig(config);
   return config;
 }
 
@@ -708,6 +694,14 @@ static ModelConfig ConfigEmbeddingGemma2_LM() {
   // W = 513 gives [q - 512, q + 512] (|q - k| <= 512).
   config.attention_window_sizes = RepeatedAttentionWindowSizes<24, 6>(
       {513, 513, 513, 513, 513, config.max_seq_len});
+  return config;
+}
+
+static ModelConfig ConfigEmbeddingGemma2() {
+  ModelConfig config = ConfigEmbeddingGemma2_LM();
+  config.display_name = "EmbeddingGemma2";
+  config.model = Model::EMBEDDING_GEMMA2;
+  AddGemma4VitConfig(config);
   return config;
 }
 
@@ -1018,6 +1012,8 @@ static ModelConfig ConfigFromModel(Model model) {
       return ConfigGemma4_E4B_LM();
     case Model::EMBEDDING_GEMMA2_LM:
       return ConfigEmbeddingGemma2_LM();
+    case Model::EMBEDDING_GEMMA2:
+      return ConfigEmbeddingGemma2();
     default:
       HWY_ABORT("Model type %d unknown.", static_cast<int>(model));
   }
@@ -1079,6 +1075,8 @@ const char* ModelPrefix(Model model) {
       return "gemma4-e4b-lm";
     case Model::EMBEDDING_GEMMA2_LM:
       return "embeddinggemma2-lm";
+    case Model::EMBEDDING_GEMMA2:
+      return "embeddinggemma2";
     default:
       HWY_ABORT("Model type %d unknown.", static_cast<int>(model));
   }
@@ -1699,7 +1697,8 @@ Model DeduceModel(const Path& blob_path, size_t layers, int layer_types) {
       return Model::GEMMA3_270M;
 
     case 24:
-      return Model::EMBEDDING_GEMMA2_LM;
+      return (layer_types & kDeducedViT) ? Model::EMBEDDING_GEMMA2
+                                         : Model::EMBEDDING_GEMMA2_LM;
 
     case 26:
       if (layer_types & (kDeducedViT | kDeducedKqNorm)) {

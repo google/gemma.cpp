@@ -97,7 +97,12 @@ GemmaChatTemplate::GemmaChatTemplate(const GemmaTokenizer& tokenizer,
   // Gemma 4 uses different image boundary tokens than Gemma 3.
   // Gemma 4: <|image> (255999) ... <image|> (258882)
   // Gemma 3: \n\n<start_of_image> ... <end_of_image>\n\n
-  if (model == Model::GEMMA4_2B || model == Model::GEMMA4_E4B) {
+  if (model == Model::EMBEDDING_GEMMA2) {
+    // EmbeddingGemma 2 uses bare <|image> (255999) ... <image|> (258882)
+    // without surrounding newlines.
+    vlm_soi_ = {255999};
+    vlm_eoi_ = {258882};
+  } else if (model == Model::GEMMA4_2B || model == Model::GEMMA4_E4B) {
     // HF format: \n\n<|image><|image|>...<image|>\n\n
     // Token 108 = \n in Gemma 4 tokenizer.
     vlm_soi_ = {108, 108, 255999};  // \n\n<|image>

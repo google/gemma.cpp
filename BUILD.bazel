@@ -1052,6 +1052,7 @@ cc_test(
         ":weights",
         "@googletest//:gtest_main",  # buildcleaner: keep
         "//compression:types",
+        "//paligemma:image",
         "@highway//:hwy",
     ],
 )

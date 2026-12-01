@@ -17,6 +17,7 @@
 #include "gemma/gemma_args.h"
 #include "gemma/weights.h"
 #include "ops/matmul.h"
+#include "paligemma/image.h"
 #include "util/mat.h"
 #include "util/threading_context.h"
 #include "hwy/aligned_allocator.h"
@@ -38,6 +39,11 @@ namespace gcpp {
 namespace HWY_NAMESPACE {
 
 // Defined in gemma.cc.
+void GenerateImageTokensT(const ModelConfig& config,
+                          const RuntimeConfig& runtime_config, size_t seq_len,
+                          const WeightsPtrs& weights, const Image& image,
+                          ImageTokens& image_tokens, MatMulEnv& env,
+                          TimingInfo& timing_info);
 void ComputeEmbeddingT(const RuntimeConfig& runtime_config_in,
                        const PromptTokens& prompt, const ModelConfig& config,
                        const InferenceArgs& inference,
@@ -59,6 +65,7 @@ HWY_AFTER_NAMESPACE();
 namespace gcpp {
 namespace {
 
+HWY_EXPORT(GenerateImageTokensT);
 HWY_EXPORT(ComputeEmbeddingT);
 HWY_EXPORT(ComputeEmbeddingsT);
 
@@ -266,6 +273,193 @@ TEST(EmbeddingGemma2Test, MatryoshkaTruncation) {
     ASSERT_EQ(batched[0].size(), expected_dim);
     EXPECT_NEAR(NormSquared(batched[0]), 1.0, 1e-5);
     EXPECT_GT(Cosine(single, batched[0]), 0.9999) << "dim=" << dim;
+  }
+}
+
+struct VisionTestModel {
+  VisionTestModel(ThreadingContext& ctx, PromptWrapping wrapping)
+      : config(Model::EMBEDDING_GEMMA2, Type::kBF16, wrapping) {
+    config.num_layers = 6;
+    config.model_dim = 256;
+    config.ple_dim = 256;
+    config.vocab_size = 512;
+    config.layer_configs.resize(config.num_layers);
+    config.attention_window_sizes.resize(config.num_layers);
+    for (size_t i = 0; i < config.num_layers; ++i) {
+      LayerConfig& lc = config.layer_configs[i];
+      lc.model_dim = config.model_dim;
+      lc.ple_dim = config.ple_dim;
+      lc.ff_hidden_dim = 512;
+      if (i + 1 < config.num_layers) config.attention_window_sizes[i] = 16;
+    }
+    config.vit_config.model_dim = 128;
+    config.vit_config.seq_len = 36;  // Up to 4 soft tokens after 3x3 pooling.
+    config.vit_config.layer_configs.resize(2);
+    for (LayerConfig& vlc : config.vit_config.layer_configs) {
+      vlc.model_dim = 128;
+      vlc.ff_hidden_dim = 256;
+      vlc.heads = 2;
+      vlc.kv_heads = 2;
+      vlc.qkv_dim = 64;
+    }
+
+    weights = std::make_unique<WeightsPtrs>(config);
+    uint64_t seed = 100;
+    AllocateRandom(weights->embedder_input_embedding, ++seed, ctx, owners);
+    AllocateRandom(weights->final_norm_scale, ++seed, ctx, owners);
+    AllocateRandom(weights->ple_model_proj, ++seed, ctx, owners);
+    AllocateRandom(weights->ple_proj_norm, ++seed, ctx, owners);
+    AllocateRandom(weights->default_proj, ++seed, ctx, owners);
+    AllocateRandom(weights->vit_img_embedding_kernel, ++seed, ctx, owners);
+    AllocateRandom(weights->vit_img_pos_embedding, ++seed, ctx, owners);
+    AllocateRandom(weights->vit_img_head_kernel, ++seed, ctx, owners);
+    for (size_t i = 0; i < config.num_layers; ++i) {
+      weights->GetLayer(i)->ForEachTensor(
+          nullptr, nullptr, [&](const TensorArgs& t) {
+            if (IsUnused(t.mat.Name())) return;
+            AllocateRandom(t.mat, ++seed, ctx, owners);
+          });
+    }
+    for (size_t i = 0; i < config.vit_config.layer_configs.size(); ++i) {
+      LayerWeightsPtrs* vlayer = weights->VitLayer(i);
+      AllocateRandom(vlayer->qkv_einsum_w1, ++seed, ctx, owners);
+      AllocateRandom(vlayer->qkv_einsum_w2, ++seed, ctx, owners);
+      AllocateRandom(vlayer->attn_vec_einsum_w, ++seed, ctx, owners);
+      AllocateRandom(vlayer->gating_einsum_w1, ++seed, ctx, owners);
+      AllocateRandom(vlayer->gating_einsum_w2, ++seed, ctx, owners);
+      AllocateRandom(vlayer->linear_w, ++seed, ctx, owners);
+      AllocateRandom(vlayer->pre_attention_norm_scale, ++seed, ctx, owners);
+      AllocateRandom(vlayer->post_attention_norm_scale, ++seed, ctx, owners);
+      AllocateRandom(vlayer->pre_ffw_norm_scale, ++seed, ctx, owners);
+      AllocateRandom(vlayer->post_ffw_norm_scale, ++seed, ctx, owners);
+      AllocateRandom(vlayer->query_norm_scale, ++seed, ctx, owners);
+      AllocateRandom(vlayer->key_norm_scale, ++seed, ctx, owners);
+    }
+  }
+
+  ModelConfig config;
+  std::unique_ptr<WeightsPtrs> weights;
+  std::vector<MatOwner> owners;
+};
+
+TEST(EmbeddingGemma2Test, VisionEmbedding) {
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+  VisionTestModel model(ctx, PromptWrapping::GEMMA_IT);
+
+  const size_t pool_dim = model.config.vit_config.pool_dim;
+  const size_t num_soft_tokens =
+      model.config.vit_config.seq_len / (pool_dim * pool_dim);
+  ASSERT_EQ(num_soft_tokens, 4u);
+
+  auto embed_image = [&](bool invert) {
+    std::vector<float> pixels(96 * 96 * 3);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+      const float v = static_cast<float>(i % 251);
+      pixels[i] = invert ? (255.0f - v) : v;
+    }
+    Image image;
+    image.Set(96, 96, pixels.data());
+
+    ImageTokens image_tokens("image_tokens",
+                             Extents2D(num_soft_tokens, model.config.model_dim),
+                             ctx.allocator, MatPadding::kOdd);
+    image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+
+    TimingInfo timing_info;
+    RuntimeConfig runtime_config;
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+        model.config, runtime_config, /*seq_len=*/64, *model.weights, image,
+        image_tokens, env, timing_info);
+    EXPECT_EQ(image_tokens.Rows(), 4u);
+
+    std::vector<int> prompt_vec = {BOS_ID, -2, -2, -2, -2, 10, 20, 1};
+    int stream_calls = 0;
+    runtime_config.batch_stream_token = [&](size_t, size_t, int, float) {
+      ++stream_calls;
+      return true;
+    };
+    runtime_config.image_tokens = &image_tokens;
+    InferenceArgs inference;
+    inference.seq_len = 64;
+
+    hwy::AlignedVector<float> emb;
+    HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(
+        runtime_config, PromptTokens(prompt_vec), model.config, inference,
+        *model.weights, emb, env);
+    EXPECT_EQ(stream_calls, 0);
+    return emb;
+  };
+
+  const hwy::AlignedVector<float> emb1 = embed_image(/*invert=*/false);
+  const hwy::AlignedVector<float> emb2 = embed_image(/*invert=*/true);
+  ASSERT_EQ(emb1.size(), kEmbeddingGemma2Dim);
+  ASSERT_EQ(emb2.size(), kEmbeddingGemma2Dim);
+  EXPECT_NEAR(NormSquared(emb1), 1.0, 1e-5);
+  EXPECT_NEAR(NormSquared(emb2), 1.0, 1e-5);
+  EXPECT_LT(Cosine(emb1, emb2), 0.999);
+}
+
+TEST(EmbeddingGemma2Test, VisionEmbeddingCornerCaseSizes) {
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+  VisionTestModel model(ctx, PromptWrapping::GEMMA_PT);
+
+  const size_t pool_dim = model.config.vit_config.pool_dim;
+  const size_t max_soft_tokens =
+      model.config.vit_config.seq_len / (pool_dim * pool_dim);
+  ASSERT_EQ(max_soft_tokens, 4u);
+
+  // Reuse one ImageTokens buffer across shrinking and growing pooled counts.
+  ImageTokens image_tokens("image_tokens",
+                           Extents2D(max_soft_tokens, model.config.model_dim),
+                           ctx.allocator, MatPadding::kOdd);
+  image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+
+  struct SizeCase {
+    int width;
+    int height;
+  };
+  // Covers very small (< patch_width), non-square, and very large images.
+  const SizeCase kCases[] = {
+      {1, 1},     {1, 10},    {10, 1},      {15, 15},   {100, 200},
+      {200, 100}, {1024, 1024}, {4096, 16}, {16, 4096},
+  };
+
+  InferenceArgs inference;
+  inference.seq_len = 64;
+
+  for (const SizeCase& tc : kCases) {
+    std::vector<float> pixels(static_cast<size_t>(tc.width) * tc.height * 3);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+      pixels[i] = static_cast<float>(i % 251);
+    }
+    Image image;
+    image.Set(tc.width, tc.height, pixels.data());
+
+    TimingInfo timing_info;
+    RuntimeConfig runtime_config;
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+        model.config, runtime_config, /*seq_len=*/64, *model.weights, image,
+        image_tokens, env, timing_info);
+    ASSERT_GT(image_tokens.Rows(), 0u) << tc.width << "x" << tc.height;
+    ASSERT_LE(image_tokens.Rows(), max_soft_tokens)
+        << tc.width << "x" << tc.height;
+
+    std::vector<int> prompt_vec = {BOS_ID};
+    prompt_vec.insert(prompt_vec.end(), image_tokens.Rows(), -2);
+    prompt_vec.push_back(1);
+    runtime_config.image_tokens = &image_tokens;
+
+    hwy::AlignedVector<float> emb;
+    HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(
+        runtime_config, PromptTokens(prompt_vec), model.config, inference,
+        *model.weights, emb, env);
+    ASSERT_EQ(emb.size(), kEmbeddingGemma2Dim) << tc.width << "x" << tc.height;
+    for (float v : emb) {
+      ASSERT_TRUE(std::isfinite(v)) << tc.width << "x" << tc.height;
+    }
+    EXPECT_NEAR(NormSquared(emb), 1.0, 1e-5) << tc.width << "x" << tc.height;
   }
 }
 

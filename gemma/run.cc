@@ -192,6 +192,28 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
                                     .use_spinning = args.threading.spin};
     inference.CopyTo(runtime_config);
     std::vector<int> prompt;
+    if (config.IsEmbedding()) {
+      prompt.clear();
+      HWY_ASSERT(gemma.Tokenizer().Encode(prompt_string, &prompt));
+      if (IsEmbeddingGemma2(config.model)) {
+        if (have_image) {
+          prompt = gemma.ChatTemplate().WrapVLM(prompt, image_tokens.Rows());
+          runtime_config.image_tokens = &image_tokens;
+        }
+        prompt.insert(prompt.begin(), BOS_ID);
+        prompt.push_back(config.eos_id);
+      }
+      prompt_size = prompt.size();
+      hwy::AlignedVector<float> embedding;
+      gemma.ComputeEmbedding(runtime_config, prompt, embedding, env);
+      std::cout << "[ Embedding: size " << embedding.size() << " ]\n";
+      for (size_t i = 0; i < embedding.size(); ++i) {
+        std::cout << embedding[i] << (i + 1 < embedding.size() ? " " : "\n");
+      }
+      if (!is_interactive) break;
+      continue;
+    }
+
     size_t prefix_end = 0;
     if (have_image) {
       prompt = WrapAndTokenize(gemma.Tokenizer(), gemma.ChatTemplate(),
@@ -222,24 +244,6 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
       for (int i = 0; i < prompt_size; ++i) {
         fprintf(stderr, "DDD TOKEN %3d: %6d\n", i, prompt[i]);
       }
-    }
-
-    if (config.IsEmbedding()) {
-      prompt.clear();
-      HWY_ASSERT(gemma.Tokenizer().Encode(prompt_string, &prompt));
-      if (IsEmbeddingGemma2(config.model)) {
-        prompt.insert(prompt.begin(), BOS_ID);
-        prompt.push_back(config.eos_id);
-      }
-      prompt_size = prompt.size();
-      hwy::AlignedVector<float> embedding;
-      gemma.ComputeEmbedding(runtime_config, prompt, embedding, env);
-      std::cout << "[ Embedding: size " << embedding.size() << " ]\n";
-      for (size_t i = 0; i < embedding.size(); ++i) {
-        std::cout << embedding[i] << (i + 1 < embedding.size() ? " " : "\n");
-      }
-      if (!is_interactive) break;
-      continue;
     }
 
     // Generate until EOS or max_generated_tokens.

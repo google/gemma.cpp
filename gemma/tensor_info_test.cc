@@ -213,5 +213,35 @@ TEST(TensorInfoRegistryTest, EmbeddingGemma2Shapes) {
   EXPECT_EQ(qkv2_global->shape, (std::vector<size_t>{2 * 1 * 512, 512}));
 }
 
+TEST(TensorInfoRegistryTest, EmbeddingGemma2VisionShapes) {
+  const ModelConfig config(Model::EMBEDDING_GEMMA2, Type::kBF16,
+                           PromptWrapping::GEMMA_IT);
+  EXPECT_TRUE(config.HasGemma4Vit());
+  const TensorInfoRegistry tensors(config);
+
+  const TensorInfo* default_proj = tensors.Find("default_proj");
+  ASSERT_NE(default_proj, nullptr);
+  EXPECT_EQ(default_proj->shape, (std::vector<size_t>{768, 512}));
+
+  const TensorInfo* img_emb = tensors.Find("img_emb_kernel");
+  ASSERT_NE(img_emb, nullptr);
+  EXPECT_EQ(img_emb->shape, (std::vector<size_t>{768, 3 * 16 * 16}));
+
+  const TensorInfo* img_pos = tensors.Find("img_pos_emb");
+  ASSERT_NE(img_pos, nullptr);
+  EXPECT_EQ(img_pos->shape, (std::vector<size_t>{20480, 768}));
+
+  const TensorInfo* img_head = tensors.Find("img_head_kernel");
+  ASSERT_NE(img_head, nullptr);
+  EXPECT_EQ(img_head->shape, (std::vector<size_t>{512, 768}));
+
+  const TensorInfo* vit_qkv1 = tensors.Find("vit_qkv1_w_0");
+  ASSERT_NE(vit_qkv1, nullptr);
+  EXPECT_EQ(vit_qkv1->shape, (std::vector<size_t>{12 * 64, 768}));
+  const TensorInfo* vit_qkv2 = tensors.Find("vit_qkv2_w_15");
+  ASSERT_NE(vit_qkv2, nullptr);
+  EXPECT_EQ(vit_qkv2->shape, (std::vector<size_t>{2 * 12 * 64, 768}));
+}
+
 }  // namespace
 }  // namespace gcpp
