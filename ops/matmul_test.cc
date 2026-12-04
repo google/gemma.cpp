@@ -558,6 +558,83 @@ void TestMxFp4EdgeCases() {
   }
 }
 
+// Verifies biased 4-bit dot products + bias_sum correction across M = 1..4 for
+// +/-1.0f (+/-127) and zero rows, plus a partial tail block with non-zero
+// trailing weight nibbles (runs on SSE4/EMU128 too).
+template <typename TB>
+void TestBlock4BiasFor(ThreadingContext& ctx) {
+  MatMulEnv env(ctx);
+  const hn::ScalableTag<float> df;
+  constexpr size_t kBlocks = 2, kFullK = kBlocks * TB::kBlockSize;
+  constexpr size_t kTailK = 50, N = 8;
+  constexpr uint8_t kMax = IsQ4_0Stream<TB>() ? 15 : 7;
+  constexpr uint8_t kMin = IsQ4_0Stream<TB>() ? 0 : 15;
+  constexpr uint8_t kPairs[4] = {
+      static_cast<uint8_t>(kMax | (kMax << 4)),
+      static_cast<uint8_t>(kMin | (kMin << 4)),
+      static_cast<uint8_t>(kMax | (kMin << 4)),
+      static_cast<uint8_t>(kMin | (kMax << 4)),
+  };
+  MatStorageT<TB> BT("BT", Extents2D(N, kFullK), env.ctx.allocator,
+                     MatPadding::kPacked);
+  BT.SetScale(1.0f);
+  const BF16 pos1 = hwy::BF16FromF32(1.0f), neg1 = hwy::BF16FromF32(-1.0f);
+  uint8_t* base = reinterpret_cast<uint8_t*>(BT.Span().ptr);
+  for (size_t i = 0; i < N * kBlocks; ++i) {
+    uint8_t* blk = base + i * TB::kBlockBytes;
+    if constexpr (IsQ4_0Stream<TB>()) {
+      hwy::CopyBytes(&pos1, blk, sizeof(BF16));
+    } else {
+      blk[0] = 127;
+    }
+    for (size_t j = 0; j < 16; ++j) {
+      const uint8_t mix =
+          static_cast<uint8_t>(((j + i) & 15) | (((15 - j + i) & 15) << 4));
+      blk[sizeof(typename TB::ScaleT) + j] =
+          (i < 8) ? kPairs[(i + i / kBlocks) & 3] : mix;
+    }
+  }
+  MatStorageT<BF16> A("A", Extents2D(4, kFullK), env.ctx.allocator,
+                      MatPadding::kOdd);
+  ZeroInit(A);
+  for (size_t k = 0; k < kFullK; ++k) {
+    A.Row(0)[k] = pos1;
+    A.Row(1)[k] = neg1;
+    A.Row(3)[k] = ((k / 2) & 1) ? neg1 : pos1;  // Row 2 stays zero.
+  }
+  for (size_t K : {kFullK, kTailK}) {
+    MatPtrT<TB> BT_sub("BT_sub", Extents2D(N, K));
+    BT_sub.SetPtr(BT.Span().ptr, kFullK);
+    BT_sub.SetScale(1.0f);
+    for (size_t M = 1; M <= 4; ++M) {
+      MatPtrT<BF16> A_sub("A_sub", Extents2D(M, K));
+      A_sub.SetPtr(A.Row(0), A.Stride());
+      MatStorageT<float> C("C", Extents2D(M, N), env.ctx.allocator,
+                           MatPadding::kOdd);
+      C.AllocateAndAttachRowPtrs(env.row_ptrs);
+      MMOptions options;
+      for (size_t rep = 0; rep < 4; ++rep) {
+        MatMulStatic(A_sub, BT_sub, /*add=*/nullptr, env, C, options);
+        for (size_t r = 0; r < M; ++r) {
+          for (size_t c = 0; c < N; ++c) {
+            const float exp =
+                Dot(df, MakeConst(BT.Span()), c * kFullK, A.Row(r), K);
+            HWY_ASSERT(hwy::ScalarAbs(C.Row(r)[c] - exp) <=
+                       1e-5f * hwy::ScalarAbs(exp) + 1e-5f);
+          }
+        }
+      }
+    }
+  }
+}
+
+void TestBlock4Bias() {
+  ThreadingArgs threading_args;
+  ThreadingContext ctx(threading_args);
+  TestBlock4BiasFor<Q4_0Stream>(ctx);
+  TestBlock4BiasFor<MxFp4Stream>(ctx);
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -570,6 +647,7 @@ int64_t first_target = 0;  // none run yet
 HWY_BEFORE_TEST(MatMulTest);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestTiny);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestMxFp4EdgeCases);
+HWY_EXPORT_AND_TEST_P(MatMulTest, TestBlock4Bias);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestAllMatMul);
 HWY_AFTER_TEST();
 

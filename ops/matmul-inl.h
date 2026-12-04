@@ -409,6 +409,51 @@ static HWY_INLINE HWY_ATTR hn::Vec<DU8> UnpackNibbles32(
   return hn::And(hn::Combine(du8, raw_hi, raw), mask_0f);
 }
 
+// 4-bit weights are unpacked with a positive bias (Q4_0: [0, 15], bias 8;
+// MxFp4: 2*E2M1+12 in [0, 24], bias 12), fitting in both uint8_t and int8_t.
+// x86 VNNI uses 1x vpdpbusd; pre-VNNI x86 (SSSE3..AVX3) uses non-saturating
+// pmaddubsw + pmaddwd; other targets (NEON sdot, SVE svdot, SSE2, ...)
+// BitCast to int8_t for native i8*i8 dot products.
+template <class DI32, class VU8, class VI8>
+static HWY_INLINE HWY_ATTR hn::Vec<DI32> Dot4Bit32(
+    const DI32 di32, const VU8 b, const VI8 a) {
+#if HWY_TARGET <= HWY_AVX3_DL
+  return hn::SumOfMulQuadAccumulate(di32, b, a, hn::Zero(di32));
+#elif HWY_TARGET <= HWY_SSSE3
+  const hn::Repartition<int16_t, DI32> di16;
+  return hn::WidenMulPairwiseAdd(di32, hn::SatWidenMulPairwiseAdd(di16, b, a),
+                                 hn::Set(di16, 1));
+#else
+  const hn::Repartition<int8_t, DI32> di8;
+  return hn::SumOfMulQuadAccumulate(di32, hn::BitCast(di8, b), a,
+                                    hn::Zero(di32));
+#endif
+}
+
+template <class DI32, class VU8, class VI8>
+static HWY_INLINE HWY_ATTR hn::Vec<DI32> Dot4Bit16x2(
+    const DI32 di32, const VU8 b_low, const VU8 b_high, const VI8 a_low,
+    const VI8 a_high) {
+#if HWY_TARGET <= HWY_AVX3_DL
+  const auto acc_low =
+      hn::SumOfMulQuadAccumulate(di32, b_low, a_low, hn::Zero(di32));
+  return hn::SumOfMulQuadAccumulate(di32, b_high, a_high, acc_low);
+#elif HWY_TARGET <= HWY_SSSE3
+  const hn::Repartition<int16_t, DI32> di16;
+  // Pair sums <= 6096, so p_low + p_high <= 12192 < 32767 shares one pmaddwd.
+  const auto p_low = hn::SatWidenMulPairwiseAdd(di16, b_low, a_low);
+  const auto p_high = hn::SatWidenMulPairwiseAdd(di16, b_high, a_high);
+  return hn::WidenMulPairwiseAdd(di32, hn::Add(p_low, p_high),
+                                 hn::Set(di16, 1));
+#else
+  const hn::Repartition<int8_t, DI32> di8;
+  const auto acc_low = hn::SumOfMulQuadAccumulate(
+      di32, hn::BitCast(di8, b_low), a_low, hn::Zero(di32));
+  return hn::SumOfMulQuadAccumulate(di32, hn::BitCast(di8, b_high), a_high,
+                                    acc_low);
+#endif
+}
+
 // Format adapter traits for 32-element 4-bit block-quantized B streams.
 // Defined at namespace scope because GCC rejects explicit full template
 // specializations inside class MMKernel.
@@ -420,10 +465,12 @@ struct Block4Traits<Q4_0Stream> {
   static constexpr size_t kBlockSize = Q4_0Stream::kBlockSize;
   static constexpr size_t kBlockBytes = Q4_0Stream::kBlockBytes;
   static constexpr float kPostScale = 1.0f;
+  static constexpr int32_t kBias = 8;
+  static constexpr int32_t kMaxBiasedWeight = 15;
 
-  template <class DI8>
-  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackConst(const DI8 di8) {
-    return hn::Set(di8, 8);
+  template <class DU8>
+  static constexpr int UnpackConst(const DU8) {
+    return 0;
   }
 
   template <class DF4>
@@ -446,25 +493,21 @@ struct Block4Traits<Q4_0Stream> {
     return hn::PromoteLowerTo(df4, v_bf16);
   }
 
-  template <class DU8, class DI8 = hn::RebindToSigned<DU8>>
-  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackBlock32(
-      const uint8_t* HWY_RESTRICT blk, const DU8 du8, const DI8 di8,
-      const hn::Vec<DU8> mask_0f, const hn::Vec<DI8> offset_8) {
-    const auto nibs =
-        UnpackNibbles32(blk + sizeof(Q4_0Stream::ScaleT), du8, mask_0f);
-    return hn::Sub(hn::BitCast(di8, nibs), offset_8);
+  template <class DU8>
+  static HWY_INLINE HWY_ATTR hn::Vec<DU8> UnpackBlock32(
+      const uint8_t* HWY_RESTRICT blk, const DU8 du8,
+      const hn::Vec<DU8> mask_0f, int /*unused*/) {
+    return UnpackNibbles32(blk + sizeof(Q4_0Stream::ScaleT), du8, mask_0f);
   }
 
   static HWY_INLINE HWY_ATTR void UnpackBlock16(
       const uint8_t* HWY_RESTRICT blk, const hn::Full128<uint8_t> du8,
-      const hn::Full128<int8_t> di8,
-      const hn::Vec<hn::Full128<uint8_t>> mask_0f,
-      const hn::Vec<hn::Full128<int8_t>> offset_8,
-      hn::Vec<hn::Full128<int8_t>>& low, hn::Vec<hn::Full128<int8_t>>& high) {
+      const hn::Vec<hn::Full128<uint8_t>> mask_0f, int /*unused*/,
+      hn::Vec<hn::Full128<uint8_t>>& low, hn::Vec<hn::Full128<uint8_t>>& high) {
     const hn::Vec<hn::Full128<uint8_t>> raw =
         hn::LoadU(du8, blk + sizeof(Q4_0Stream::ScaleT));
-    low = hn::Sub(hn::BitCast(di8, hn::And(raw, mask_0f)), offset_8);
-    high = hn::Sub(hn::BitCast(di8, hn::ShiftRight<4>(raw)), offset_8);
+    low = hn::And(raw, mask_0f);
+    high = hn::ShiftRight<4>(raw);
   }
 };
 
@@ -472,6 +515,8 @@ template <>
 struct Block4Traits<MxFp4Stream> {
   static constexpr size_t kBlockSize = MxFp4Stream::kBlockSize;
   static constexpr size_t kBlockBytes = MxFp4Stream::kBlockBytes;
+  static constexpr int32_t kBias = 12;
+  static constexpr int32_t kMaxBiasedWeight = 24;
   static_assert(sizeof(MxFp4Stream) == kBlockBytes);
   static_assert(kMaxKC % kBlockSize == 0);
   // Pre-attenuate E8M0 block scales by 2^-23 in LoadScales4 so accumulating
@@ -491,12 +536,13 @@ struct Block4Traits<MxFp4Stream> {
                     static_cast<double>(kPostScale) ==
                 0.5);
 
-  template <class DI8>
-  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackConst(const DI8 di8) {
-    HWY_ALIGN static constexpr int8_t kLut2xE2M1[16] = {
-        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+  template <class DU8>
+  static HWY_INLINE HWY_ATTR hn::Vec<DU8> UnpackConst(const DU8 du8) {
+    // 2 * E2M1 + 12 in [0, 24].
+    HWY_ALIGN static constexpr uint8_t kLut2xE2M1Biased[16] = {
+        12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
     };
-    return hn::LoadDup128(di8, kLut2xE2M1);
+    return hn::LoadDup128(du8, kLut2xE2M1Biased);
   }
 
   template <class DF4>
@@ -519,27 +565,24 @@ struct Block4Traits<MxFp4Stream> {
     return hn::Mul(hn::BitCast(df4, bits), hn::Set(df4, kPreScale));
   }
 
-  template <class DU8, class DI8 = hn::RebindToSigned<DU8>>
-  static HWY_INLINE HWY_ATTR hn::Vec<DI8> UnpackBlock32(
-      const uint8_t* HWY_RESTRICT blk, const DU8 du8, const DI8 di8,
-      const hn::Vec<DU8> mask_0f, const hn::Vec<DI8> lut_2x_e2m1) {
-    const auto nibs =
-        UnpackNibbles32(blk + sizeof(MxFp4Stream::ScaleT), du8, mask_0f);
-    return hn::TableLookupBytes(lut_2x_e2m1, hn::BitCast(di8, nibs));
+  template <class DU8>
+  static HWY_INLINE HWY_ATTR hn::Vec<DU8> UnpackBlock32(
+      const uint8_t* HWY_RESTRICT blk, const DU8 du8,
+      const hn::Vec<DU8> mask_0f, const hn::Vec<DU8> lut_2x_e2m1) {
+    return hn::TableLookupBytes(
+        lut_2x_e2m1,
+        UnpackNibbles32(blk + sizeof(MxFp4Stream::ScaleT), du8, mask_0f));
   }
 
   static HWY_INLINE HWY_ATTR void UnpackBlock16(
       const uint8_t* HWY_RESTRICT blk, const hn::Full128<uint8_t> du8,
-      const hn::Full128<int8_t> di8,
       const hn::Vec<hn::Full128<uint8_t>> mask_0f,
-      const hn::Vec<hn::Full128<int8_t>> lut_2x_e2m1,
-      hn::Vec<hn::Full128<int8_t>>& low, hn::Vec<hn::Full128<int8_t>>& high) {
+      const hn::Vec<hn::Full128<uint8_t>> lut_2x_e2m1,
+      hn::Vec<hn::Full128<uint8_t>>& low, hn::Vec<hn::Full128<uint8_t>>& high) {
     const hn::Vec<hn::Full128<uint8_t>> raw =
         hn::LoadU(du8, blk + sizeof(MxFp4Stream::ScaleT));
-    low = hn::TableLookupBytes(lut_2x_e2m1,
-                               hn::BitCast(di8, hn::And(raw, mask_0f)));
-    high = hn::TableLookupBytes(lut_2x_e2m1,
-                                hn::BitCast(di8, hn::ShiftRight<4>(raw)));
+    low = hn::TableLookupBytes(lut_2x_e2m1, hn::And(raw, mask_0f));
+    high = hn::TableLookupBytes(lut_2x_e2m1, hn::ShiftRight<4>(raw));
   }
 };
 
@@ -947,9 +990,10 @@ class MMKernel {
     HWY_DASSERT(imc == mc);
   }
 
+  template <int32_t kBias>
   static HWY_INLINE HWY_ATTR float QuantizeActivationRow(
       const BF16* HWY_RESTRICT ar, size_t kc, size_t num_blocks,
-      int8_t* HWY_RESTRICT q_a_row) {
+      int8_t* HWY_RESTRICT q_a_row, int32_t* HWY_RESTRICT bias_sum_row) {
     static constexpr size_t kBlockSize = 32;
     const hn::CappedTag<hwy::bfloat16_t, 16> dbf;
     const hn::Repartition<float, decltype(dbf)> df;
@@ -982,6 +1026,7 @@ class MMKernel {
 
     if (HWY_UNLIKELY(max_abs == 0.0f)) {
       hwy::ZeroBytes(q_a_row, num_blocks * kBlockSize);
+      hwy::ZeroBytes(bias_sum_row, num_blocks * sizeof(int32_t));
       return 0.0f;
     }
 
@@ -992,7 +1037,8 @@ class MMKernel {
     const VF vpre = hn::Set(df, pre_scale);
     const VF vinv_scale = hn::Set(df, 127.0f / (max_abs * pre_scale));
     auto quantize_block = [&](const BF16* HWY_RESTRICT ab,
-                              int8_t* HWY_RESTRICT qb) HWY_ATTR {
+                              int8_t* HWY_RESTRICT qb, size_t b) HWY_ATTR {
+      VI32 v_sum = hn::Zero(di32);
       for (size_t i = 0; i < kBlockSize; i += N_i8) {
         const VBF bf0 = hn::LoadU(dbf, ab + i);
         const VBF bf1 = hn::LoadU(dbf, ab + i + N_bf);
@@ -1012,18 +1058,26 @@ class MMKernel {
         const VI32 i1 = hn::NearestInt(hn::Mul(f1, vinv_scale));
         const VI32 i2 = hn::NearestInt(hn::Mul(f2, vinv_scale));
         const VI32 i3 = hn::NearestInt(hn::Mul(f3, vinv_scale));
+        v_sum = hn::Add(v_sum, hn::Add(hn::Add(i0, i1), hn::Add(i2, i3)));
 
         const VI16 p16_0 = hn::OrderedDemote2To(di16, i0, i1);
         const VI16 p16_1 = hn::OrderedDemote2To(di16, i2, i3);
 
         hn::StoreU(hn::OrderedDemote2To(di8, p16_0, p16_1), di8, qb + i);
       }
+      const int32_t sum_q = hn::ReduceSum(di32, v_sum);
+      if constexpr (HWY_IS_DEBUG_BUILD) {
+        int32_t stored_sum = 0;
+        for (size_t i = 0; i < kBlockSize; ++i) stored_sum += qb[i];
+        HWY_DASSERT(stored_sum == sum_q);
+      }
+      bias_sum_row[b] = kBias * sum_q;
     };
 
     const size_t full_blocks = kc / kBlockSize;
     for (size_t b = 0; b < full_blocks; ++b) {
       const size_t block_ofs = b * kBlockSize;
-      quantize_block(ar + block_ofs, q_a_row + block_ofs);
+      quantize_block(ar + block_ofs, q_a_row + block_ofs, b);
     }
     const size_t rem_ofs = full_blocks * kBlockSize;
     const size_t rem_len = kc - rem_ofs;
@@ -1032,7 +1086,7 @@ class MMKernel {
       HWY_ALIGN BF16 padded[kBlockSize];
       hwy::ZeroBytes(padded, sizeof(padded));
       hwy::CopyBytes(ar + rem_ofs, padded, rem_len * sizeof(BF16));
-      quantize_block(padded, q_a_row + rem_ofs);
+      quantize_block(padded, q_a_row + rem_ofs, full_blocks);
     }
     return max_abs;
   }
@@ -1040,7 +1094,7 @@ class MMKernel {
   template <class DI32, class DF4, class VI32 = hn::Vec<DI32>>
   static HWY_INLINE HWY_ATTR hn::Vec<DF4> TransposeReduce4(
       const DI32 di32, const DF4 df4, const VI32 acc0, const VI32 acc1,
-      const VI32 acc2, const VI32 acc3) {
+      const VI32 acc2, const VI32 acc3, const int32_t bias_sum) {
     const VI32 ab_sum = hn::Add(hn::InterleaveLower(di32, acc0, acc1),
                                 hn::InterleaveUpper(di32, acc0, acc1));
     const VI32 cd_sum = hn::Add(hn::InterleaveLower(di32, acc2, acc3),
@@ -1051,9 +1105,9 @@ class MMKernel {
       const hn::Half<DI32> di32_4;
       const auto sum4 = hn::Add(hn::LowerHalf(di32_4, acbd_sum),
                                 hn::UpperHalf(di32_4, acbd_sum));
-      return hn::ConvertTo(df4, sum4);
+      return hn::ConvertTo(df4, hn::Sub(sum4, hn::Set(di32_4, bias_sum)));
     } else {
-      return hn::ConvertTo(df4, acbd_sum);
+      return hn::ConvertTo(df4, hn::Sub(acbd_sum, hn::Set(di32, bias_sum)));
     }
   }
 
@@ -1061,12 +1115,21 @@ class MMKernel {
             class CView>
   static HWY_INLINE HWY_ATTR void LoopKC_4BitCols(
       const DU8 du8, const DF4 df4, const int8_t (*q_a)[kMaxKC],
+      const int32_t (*bias_sum_a)[kMaxKC / Block4Traits<TB>::kBlockSize],
       const float (&scale_a)[kRowsAC], const bool (&split_post_scale)[kRowsAC],
       const uint8_t* HWY_RESTRICT B_base, size_t b_stride, size_t num_blocks,
       size_t col0, const IndexRange& range_nc, const float scale,
       const float* HWY_RESTRICT add, Tag tag, CView C_MC_NC) {
     using Traits = Block4Traits<TB>;
     static constexpr size_t kBlockSize = Traits::kBlockSize;
+    static_assert(Traits::kMaxBiasedWeight <= 127,
+                  "Biased weights must fit in int8_t for BitCast");
+    static_assert(4 * Traits::kMaxBiasedWeight * 128 <= 32767,
+                  "Dot4Bit16x2 int16 pair sums must not saturate");
+    static_assert(static_cast<int32_t>(kBlockSize) *
+                          (Traits::kMaxBiasedWeight + Traits::kBias) * 127 <
+                      (1 << 24),
+                  "Block dot and bias_sum must stay exact in int32/float");
     static constexpr size_t kBlockBytes = Traits::kBlockBytes;
     static constexpr bool kWide32 = (hn::MaxLanes(du8) == 32);
 
@@ -1079,7 +1142,7 @@ class MMKernel {
     using VF4 = hn::Vec<DF4>;
 
     const VU8 mask_0f = hn::Set(du8, 0x0F);
-    const VI8 unpack_const = Traits::UnpackConst(di8);
+    const auto unpack_const = Traits::UnpackConst(du8);
 
     for (size_t inc = 0; inc < range_nc.Num(); inc += kNR) {
       const size_t row_b = range_nc.begin() + inc;
@@ -1114,27 +1177,26 @@ class MMKernel {
         const VF4 v_sb = Traits::LoadScales4(df4, blk0, blk1, blk2, blk3);
 
         if constexpr (kWide32) {
-          const VI8 b0 =
-              Traits::UnpackBlock32(blk0, du8, di8, mask_0f, unpack_const);
-          const VI8 b1 =
-              Traits::UnpackBlock32(blk1, du8, di8, mask_0f, unpack_const);
-          const VI8 b2 =
-              Traits::UnpackBlock32(blk2, du8, di8, mask_0f, unpack_const);
-          const VI8 b3 =
-              Traits::UnpackBlock32(blk3, du8, di8, mask_0f, unpack_const);
+          const VU8 b0 =
+              Traits::UnpackBlock32(blk0, du8, mask_0f, unpack_const);
+          const VU8 b1 =
+              Traits::UnpackBlock32(blk1, du8, mask_0f, unpack_const);
+          const VU8 b2 =
+              Traits::UnpackBlock32(blk2, du8, mask_0f, unpack_const);
+          const VU8 b3 =
+              Traits::UnpackBlock32(blk3, du8, mask_0f, unpack_const);
 
           auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
             if (scale_a[r] == 0.0f) return;
 
             const VI8 a = hn::Load(di8, q_a[r] + b * kBlockSize);
-            const VI32 zero = hn::Zero(di32);
-            const VI32 acc0 = hn::SumOfMulQuadAccumulate(di32, b0, a, zero);
-            const VI32 acc1 = hn::SumOfMulQuadAccumulate(di32, b1, a, zero);
-            const VI32 acc2 = hn::SumOfMulQuadAccumulate(di32, b2, a, zero);
-            const VI32 acc3 = hn::SumOfMulQuadAccumulate(di32, b3, a, zero);
+            const VI32 acc0 = Dot4Bit32(di32, b0, a);
+            const VI32 acc1 = Dot4Bit32(di32, b1, a);
+            const VI32 acc2 = Dot4Bit32(di32, b2, a);
+            const VI32 acc3 = Dot4Bit32(di32, b3, a);
 
-            const VF4 dot_f =
-                TransposeReduce4(di32, df4, acc0, acc1, acc2, acc3);
+            const VF4 dot_f = TransposeReduce4(di32, df4, acc0, acc1, acc2,
+                                               acc3, bias_sum_a[r][b]);
             sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
           };
 
@@ -1143,17 +1205,17 @@ class MMKernel {
           if constexpr (kRowsAC > 2) accumulate_row(2, sum2);
           if constexpr (kRowsAC > 3) accumulate_row(3, sum3);
         } else {
-          VI8 b0_low, b0_high;
-          VI8 b1_low, b1_high;
-          VI8 b2_low, b2_high;
-          VI8 b3_low, b3_high;
-          Traits::UnpackBlock16(blk0, du8, di8, mask_0f, unpack_const, b0_low,
+          VU8 b0_low, b0_high;
+          VU8 b1_low, b1_high;
+          VU8 b2_low, b2_high;
+          VU8 b3_low, b3_high;
+          Traits::UnpackBlock16(blk0, du8, mask_0f, unpack_const, b0_low,
                                 b0_high);
-          Traits::UnpackBlock16(blk1, du8, di8, mask_0f, unpack_const, b1_low,
+          Traits::UnpackBlock16(blk1, du8, mask_0f, unpack_const, b1_low,
                                 b1_high);
-          Traits::UnpackBlock16(blk2, du8, di8, mask_0f, unpack_const, b2_low,
+          Traits::UnpackBlock16(blk2, du8, mask_0f, unpack_const, b2_low,
                                 b2_high);
-          Traits::UnpackBlock16(blk3, du8, di8, mask_0f, unpack_const, b3_low,
+          Traits::UnpackBlock16(blk3, du8, mask_0f, unpack_const, b3_low,
                                 b3_high);
 
           auto accumulate_row = [&](size_t r, VF4& sum_r) HWY_ATTR {
@@ -1163,27 +1225,13 @@ class MMKernel {
             const VI8 a_high =
                 hn::Load(di8, q_a[r] + b * kBlockSize + kBlockSize / 2);
 
-            const VI32 zero = hn::Zero(di32);
-            const VI32 low0 =
-                hn::SumOfMulQuadAccumulate(di32, b0_low, a_low, zero);
-            const VI32 low1 =
-                hn::SumOfMulQuadAccumulate(di32, b1_low, a_low, zero);
-            const VI32 low2 =
-                hn::SumOfMulQuadAccumulate(di32, b2_low, a_low, zero);
-            const VI32 low3 =
-                hn::SumOfMulQuadAccumulate(di32, b3_low, a_low, zero);
+            const VI32 acc0 = Dot4Bit16x2(di32, b0_low, b0_high, a_low, a_high);
+            const VI32 acc1 = Dot4Bit16x2(di32, b1_low, b1_high, a_low, a_high);
+            const VI32 acc2 = Dot4Bit16x2(di32, b2_low, b2_high, a_low, a_high);
+            const VI32 acc3 = Dot4Bit16x2(di32, b3_low, b3_high, a_low, a_high);
 
-            const VI32 acc0 =
-                hn::SumOfMulQuadAccumulate(di32, b0_high, a_high, low0);
-            const VI32 acc1 =
-                hn::SumOfMulQuadAccumulate(di32, b1_high, a_high, low1);
-            const VI32 acc2 =
-                hn::SumOfMulQuadAccumulate(di32, b2_high, a_high, low2);
-            const VI32 acc3 =
-                hn::SumOfMulQuadAccumulate(di32, b3_high, a_high, low3);
-
-            const VF4 dot_f =
-                TransposeReduce4(di32, df4, acc0, acc1, acc2, acc3);
+            const VF4 dot_f = TransposeReduce4(di32, df4, acc0, acc1, acc2,
+                                               acc3, bias_sum_a[r][b]);
             sum_r = hn::MulAdd(dot_f, v_sb, sum_r);
           };
 
@@ -1236,9 +1284,10 @@ class MMKernel {
     float scale_a[kRowsAC];
     bool split_post_scale[kRowsAC];
     HWY_ALIGN int8_t q_a[kRowsAC][kMaxKC];
+    HWY_ALIGN int32_t bias_sum_a[kRowsAC][kMaxKC / kBlockSize];
     for (size_t r = 0; r < kRowsAC; ++r) {
-      const float max_abs =
-          QuantizeActivationRow(A_view.Row(r), kc, num_blocks, q_a[r]);
+      const float max_abs = QuantizeActivationRow<Traits::kBias>(
+          A_view.Row(r), kc, num_blocks, q_a[r], bias_sum_a[r]);
       if constexpr (Traits::kPostScale != 1.0f) {
         // Multiply by kPostScale before / 127 when safe so tiny BF16 inputs
         // (e.g. 2^-126) avoid subnormal rounding/FTZ, while huge finite inputs
@@ -1264,17 +1313,18 @@ class MMKernel {
         const hn::Rebind<float,
                          hn::Half<hn::Repartition<int32_t, decltype(du8)>>>
             df4;
-        LoopKC_4BitCols<kRowsAC, TB>(du8, df4, q_a, scale_a, split_post_scale,
-                                     B_base, b_stride, num_blocks, col0,
-                                     range_nc, scale, add, tag, C_MC_NC);
+        LoopKC_4BitCols<kRowsAC, TB>(du8, df4, q_a, bias_sum_a, scale_a,
+                                     split_post_scale, B_base, b_stride,
+                                     num_blocks, col0, range_nc, scale, add,
+                                     tag, C_MC_NC);
         return;
       }
     }
     const hn::Full128<uint8_t> du8_16;
     const hn::Full128<float> df4_16;
-    LoopKC_4BitCols<kRowsAC, TB>(du8_16, df4_16, q_a, scale_a, split_post_scale,
-                                 B_base, b_stride, num_blocks, col0, range_nc,
-                                 scale, add, tag, C_MC_NC);
+    LoopKC_4BitCols<kRowsAC, TB>(du8_16, df4_16, q_a, bias_sum_a, scale_a,
+                                 split_post_scale, B_base, b_stride, num_blocks,
+                                 col0, range_nc, scale, add, tag, C_MC_NC);
   }
 
   // HWY_NOINLINE keeps q_a off B3A2C0's 50 KiB B_storage stack frame.
