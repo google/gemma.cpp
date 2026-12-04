@@ -1,4 +1,3 @@
-# [internal2] load py_binary
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
 
