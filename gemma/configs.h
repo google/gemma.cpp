@@ -331,6 +331,7 @@ enum class Model {
   GEMMA4_E4B,
   GEMMA4_E4B_LM,
   EMBEDDING_GEMMA2_LM,
+  EMBEDDING_GEMMA2,
   kSentinel,
 };
 
@@ -359,7 +360,8 @@ static inline bool IsGemma4(Model model) {
 }
 
 static inline bool IsEmbeddingGemma2(Model model) {
-  return model == Model::EMBEDDING_GEMMA2_LM;
+  return model == Model::EMBEDDING_GEMMA2_LM ||
+         model == Model::EMBEDDING_GEMMA2;
 }
 
 static inline bool IsObsolete(Model model) {

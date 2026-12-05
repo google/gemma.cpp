@@ -1942,6 +1942,7 @@ static RuntimeConfig EmbeddingRuntimeConfig(
     const RuntimeConfig& runtime_config_in, size_t max_tokens) {
   RuntimeConfig runtime_config = runtime_config_in;
   runtime_config.stream_token = [](int, float) { return true; };
+  runtime_config.batch_stream_token = nullptr;
   runtime_config.prefill_tbatch_size = max_tokens;
   // TiledAttention is the validated path for embedding prefill.
   if (runtime_config.attention_impl == AttentionImpl::kFlash) {
