@@ -169,13 +169,12 @@ void DotSoftmaxWeightedSum(const size_t num_tokens, const size_t layer_idx,
 
   const size_t cache_layer_size = layer_config.CacheLayerSize();
   const size_t seq_len = activations.SeqLen();
-  // All layers should have the same number of heads.
-  HWY_DASSERT(activations.div_heads.GetDivisor() == layer_config.heads);
+  const hwy::Divisor div_heads(layer_config.heads);
 
   // For each head/token/query, compute Q.K, softmax, and weighted V.
   const auto func = [&](const size_t task, size_t worker) HWY_ATTR {
-    const size_t tq_idx = activations.div_heads.Divide(task);
-    const size_t head = activations.div_heads.Remainder(task);
+    const size_t tq_idx = div_heads.Divide(task);
+    const size_t head = div_heads.Remainder(task);
     GCPP_ZONE(ctx, worker, Zones::kGenAttentionDotSoftmaxWeightedSumPar);
 
     const size_t qi = div_qbatch.Remainder(tq_idx);
@@ -203,7 +202,10 @@ void DotSoftmaxWeightedSum(const size_t num_tokens, const size_t layer_idx,
     // Make strided read-only views into the kv cache for
     // this query and head.
     const size_t head_offset = (head / kHeadGroups) * qkv_dim * 2;
-    const size_t kv_head_offset = layer_idx * cache_layer_size + head_offset;
+    const size_t layer_offset =
+        qbatch.KV(qi).cache ? qbatch.KV(qi).cache->layer_flat_offsets[layer_idx]
+                            : layer_idx * cache_layer_size;
+    const size_t kv_head_offset = layer_offset + head_offset;
     MatPtrT<KV_t> k("k_view", Extents2D(seq_len, qkv_dim));
     k.SetPtr(kv_cache.Row(0) + kv_head_offset, kv_cache.Stride());
     MatPtrT<KV_t> v("v_view", Extents2D(seq_len, qkv_dim));
