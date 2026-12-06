@@ -46,7 +46,27 @@ The binaries will be created at:
 
 **Optional arguments:**
 - `--port`: Port to listen on (default: 8080)
-- `--model`: Model name for API endpoints (default: gemma3-4b)
+- `--model`: Model name for API endpoints (default: gemma3-4b). This only sets the name used in the HTTP route; the model architecture is read from the weights file.
+
+For the documented starting configuration, download and extract the Gemma 2 `gemma2-2b-it-sfp` weights by following [Quick Start](README.md#step-1-obtain-model-weights-and-tokenizer-from-kaggle-or-hugging-face-hub). From the repository root, with `2b-it-sfp.sbs` and `tokenizer.spm` in `build/`, run:
+
+```bash
+./build/gemma_api_server \
+  --tokenizer build/tokenizer.spm \
+  --weights build/2b-it-sfp.sbs \
+  --model gemma2-2b \
+  --port 8080
+```
+
+The generate-content and streaming routes then use `/v1beta/models/gemma2-2b:generateContent` and `/v1beta/models/gemma2-2b:streamGenerateContent`. For example:
+
+```bash
+curl -X POST http://localhost:8080/v1beta/models/gemma2-2b:generateContent \
+  -H "Content-Type: application/json" \
+  -d '{"contents":[{"parts":[{"text":"Hello, how are you?"}]}]}'
+```
+
+The obsolete Gemma 1 `2b-pt.sbs` file referenced in #911 is not supported by current gemma.cpp.
 
 ### Using the Unified Client
 
