@@ -995,6 +995,33 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "ffw_test",
+    srcs = ["gemma/ffw_test.cc"],
+    local_defines = ["HWY_IS_TEST"],
+    # MatMulEnvs are up to 20GB large.
+    tags = ["requires-mem:28g"],
+    deps = [
+        ":activations",
+        ":allocator",
+        ":attention",
+        ":basics",
+        ":configs",
+        ":gemma_args",
+        ":mat",
+        ":matmul_env",
+        ":tensor_info",
+        ":test_util",
+        ":threading_context",
+        ":weights",
+        "@googletest//:gtest_main",  # buildcleaner: keep
+        "//compression:compress",
+        "//compression:types",
+        "@highway//:hwy",
+        "@highway//:hwy_test_util",
+    ],
+)
+
 cc_library(
     name = "cross_entropy",
     srcs = ["evals/cross_entropy.cc"],

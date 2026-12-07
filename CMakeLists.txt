@@ -383,6 +383,7 @@ set(GEMMA_TEST_FILES
   compression/sfp_test.cc
   deepseek/deepseek_test.cc
   gemma/embeddings_test.cc
+  gemma/ffw_test.cc
   gemma/gemma_args_test.cc
   gemma/tensor_info_test.cc
   gemma/weights_test.cc
