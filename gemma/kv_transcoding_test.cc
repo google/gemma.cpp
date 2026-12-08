@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -38,7 +39,7 @@ int8_t Quantize(float v, float inv_scale) {
 
 TEST_P(KVEncodingTest, EncodeDecodeRoundTrip) {
   const auto& param = GetParam();
-  constexpr size_t kTileSize = 32;
+  const size_t kTileSize = GetTileTokens(param.encoding);
   constexpr size_t qkv_dim = 256;
 
   DecodedTile original(qkv_dim, kTileSize);
@@ -72,7 +73,7 @@ TEST_P(KVEncodingTest, EncodeDecodeRoundTrip) {
 
 TEST_P(KVEncodingTest, SizeChecks) {
   const auto& param = GetParam();
-  constexpr size_t kTileSize = 32;
+  const size_t kTileSize = GetTileTokens(param.encoding);
   constexpr size_t qkv_dim = 256;
 
   DecodedTile decoded(qkv_dim, kTileSize);
@@ -91,6 +92,18 @@ TEST_P(KVEncodingTest, SizeChecks) {
                                                   too_small_encoded.size()),
                             qkv_dim, &decoded));
   }
+
+  // A DecodedTile whose shape doesn't match the encoding is rejected.
+  hwy::AlignedVector<char> encoded(required_size, 0);
+  DecodedTile wrong_shape(qkv_dim, kTileSize * 2);
+  EXPECT_FALSE(EncodeTile(param.encoding, wrong_shape, qkv_dim,
+                          hwy::Span<char>(encoded.data(), encoded.size())));
+  EXPECT_FALSE(DecodeTile(param.encoding,
+                          hwy::Span<const char>(encoded.data(), encoded.size()),
+                          qkv_dim, &wrong_shape));
+  EXPECT_FALSE(DecodeTile(param.encoding,
+                          hwy::Span<const char>(encoded.data(), encoded.size()),
+                          qkv_dim, nullptr));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -590,6 +603,54 @@ TEST(KVEncodingTest, LayoutValidationInt8MatrixAccumulation) {
           << "Decoded V mismatch at token=" << token << ", dim=" << dim;
     }
   }
+}
+
+TEST(KVEncodingTest, GetTileSizeBytesRejectsInvalidQkvDim) {
+  constexpr size_t kOverflowDim = size_t{1} << (sizeof(size_t) * 8 - 5);
+  EXPECT_EQ(GetTileSizeBytes(KVEncoding::kUnspecified, 8), std::nullopt);
+  for (KVEncoding enc : {KVEncoding::kF32, KVEncoding::kBF16, KVEncoding::kInt8,
+                         KVEncoding::kInt8VNNITwoTranspositions,
+                         KVEncoding::kBF16MatrixAccumulation,
+                         KVEncoding::kInt8MatrixAccumulation}) {
+    EXPECT_EQ(GetTileSizeBytes(enc, 0), std::nullopt);
+    EXPECT_EQ(GetTileSizeBytes(enc, std::numeric_limits<size_t>::max()),
+              std::nullopt);
+    EXPECT_EQ(GetTileSizeBytes(enc, kOverflowDim), std::nullopt);
+  }
+  EXPECT_EQ(GetTileSizeBytes(KVEncoding::kF32TwoTranspositions, 3),
+            std::nullopt);
+  EXPECT_EQ(GetTileSizeBytes(KVEncoding::kBF16MatrixAccumulation, 2),
+            std::nullopt);
+  EXPECT_EQ(GetTileSizeBytes(KVEncoding::kInt8VNNITwoTranspositions, 2),
+            std::nullopt);
+  EXPECT_EQ(GetTileSizeBytes(KVEncoding::kInt8MatrixAccumulation, 6),
+            std::nullopt);
+}
+
+TEST(KVEncodingTest, TranscodeTileRejectsOverflowAndUnalignedQkvDim) {
+  constexpr size_t kOverflowDim = size_t{1} << (sizeof(size_t) * 8 - 5);
+  for (KVEncoding enc : {KVEncoding::kF32, KVEncoding::kBF16, KVEncoding::kInt8,
+                         KVEncoding::kInt8VNNITwoTranspositions,
+                         KVEncoding::kBF16MatrixAccumulation,
+                         KVEncoding::kInt8MatrixAccumulation}) {
+    EXPECT_FALSE(TranscodeTile(enc, {}, enc, {}, kOverflowDim));
+    EXPECT_FALSE(
+        TranscodeTile(enc, {}, enc, {}, std::numeric_limits<size_t>::max()));
+  }
+  EXPECT_FALSE(TranscodeTile(KVEncoding::kInt8MatrixAccumulation, {},
+                             KVEncoding::kF32, {}, /*qkv_dim=*/6));
+}
+
+TEST(KVEncodingTest, TranscodeTileRejectsShortSpans) {
+  constexpr size_t kQkvDim = 8;
+  const size_t f32_bytes = GetTileSizeBytes(KVEncoding::kF32, kQkvDim).value();
+  hwy::AlignedVector<char> buf(f32_bytes, 0);
+  EXPECT_FALSE(TranscodeTile(
+      KVEncoding::kF32, hwy::Span<const char>(buf.data(), f32_bytes - 1),
+      KVEncoding::kF32, hwy::Span<char>(buf.data(), f32_bytes), kQkvDim));
+  EXPECT_FALSE(TranscodeTile(
+      KVEncoding::kF32, hwy::Span<const char>(buf.data(), f32_bytes),
+      KVEncoding::kF32, hwy::Span<char>(buf.data(), f32_bytes - 1), kQkvDim));
 }
 
 }  // namespace

@@ -11,9 +11,13 @@
 namespace gcpp {
 
 // Returns the size in bytes of a single KV cache tile for a given encoding.
-// Returns std::nullopt if the encoding is unsupported.
+// Returns std::nullopt if the encoding is unsupported, or if `qkv_dim` is 0,
+// unaligned for the encoding's block layout, or overflows `size_t`.
 std::optional<size_t> GetTileSizeBytes(gcpp::KVEncoding encoding,
                                        size_t qkv_dim);
+
+// Returns the number of tokens per KV cache tile for a given encoding.
+size_t GetTileTokens(gcpp::KVEncoding encoding);
 
 // Canonical representation of a single tile of K and V data decoded to float32.
 // Layout: K is [tile_size, qkv_dim] contiguous, V is [tile_size, qkv_dim]
