@@ -355,6 +355,34 @@ TEST(ConfigsTest, EmbeddingGemma2) {
 
   EXPECT_EQ(DeduceModel(Path("embeddinggemma2-lm-bf16-it.sbs"), 24, 0),
             Model::EMBEDDING_GEMMA2_LM);
+
+  const ModelConfig vlm(Model::EMBEDDING_GEMMA2, Type::kBF16,
+                        PromptWrapping::GEMMA_IT);
+  EXPECT_EQ(vlm.display_name, "EmbeddingGemma2");
+  EXPECT_TRUE(vlm.HasGemma4Vit());
+  EXPECT_TRUE(IsEmbeddingGemma2(vlm.model));
+  EXPECT_TRUE(vlm.IsEmbedding());
+  EXPECT_EQ(vlm.final_cap, 0.0f);
+  EXPECT_FALSE(vlm.HasPLETable());
+  EXPECT_EQ(vlm.EmbeddingProjDim(), kEmbeddingGemma2Dim);
+  EXPECT_EQ(vlm.vit_config.model_dim, 768u);
+  EXPECT_EQ(vlm.vit_config.patch_width, 16u);
+  EXPECT_EQ(vlm.vit_config.seq_len, 2520u);
+  EXPECT_EQ(vlm.vit_config.pool_dim, 3u);
+  EXPECT_EQ(vlm.vit_config.layer_configs.size(), 16u);
+
+  const ModelConfig vlm_bf16("embeddinggemma2-bf16-it");
+  EXPECT_EQ(vlm_bf16.model, Model::EMBEDDING_GEMMA2);
+  EXPECT_EQ(vlm_bf16.weight, Type::kBF16);
+  EXPECT_EQ(vlm_bf16.wrapping, PromptWrapping::GEMMA_IT);
+
+  const ModelConfig vlm_sfp("embeddinggemma2-sfp-pt");
+  EXPECT_EQ(vlm_sfp.model, Model::EMBEDDING_GEMMA2);
+  EXPECT_EQ(vlm_sfp.weight, Type::kSFP);
+  EXPECT_EQ(vlm_sfp.wrapping, PromptWrapping::GEMMA_PT);
+
+  EXPECT_EQ(DeduceModel(Path("embeddinggemma2-bf16-it.sbs"), 24, kDeducedViT),
+            Model::EMBEDDING_GEMMA2);
 }
 
 TEST(ConfigsTest, Gemma4FinalCap) {

@@ -211,8 +211,9 @@ class Gemma {
                            const Image& image, ImageTokens& image_tokens,
                            MatMulEnv& env, TimingInfo& timing_info) const;
 
-  // Computes normalized text embedding for embedding models (e.g.
-  // EMBEDDING_GEMMA2_LM).
+  // Computes a normalized embedding for embedding models (e.g.
+  // EMBEDDING_GEMMA2_LM, EMBEDDING_GEMMA2). Supports multimodal embeddings
+  // when `runtime_config.image_tokens` is set.
   void ComputeEmbedding(const PromptTokens& prompt,
                         hwy::AlignedVector<float>& embedding,
                         MatMulEnv& env) const;
@@ -220,7 +221,8 @@ class Gemma {
                         const PromptTokens& prompt,
                         hwy::AlignedVector<float>& embedding,
                         MatMulEnv& env) const;
-  // Computes one embedding per prompt. Prompts may differ in length. Their
+  // Computes one text-only embedding per prompt (`runtime_config.image_tokens`
+  // must be nullptr). Prompts may differ in length. Their
   // tokens pass through each layer together, which amortizes reading the
   // weights over all prompts.
   // Prompts are sorted by length and grouped such that each layer sees at

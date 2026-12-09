@@ -220,7 +220,9 @@ def _is_bf16_param(param_name: str) -> bool:
       "post_",
       "c_",
       "default_proj",
+      "img_emb_kernel",
       "img_head_kernel",
+      "vit_",
       "query_norm",
       "key_norm",
       "skip_scale",
@@ -908,11 +910,16 @@ def export_gemma4_lm_sbs(
   else:
     files = [load_path]
 
+  is_eg2 = model_specifier.startswith("embeddinggemma2-")
+  include_vit = is_eg2 and "-lm-" not in model_specifier
+
   params: Dict[str, Any] = {}
   for file in files:
     with safetensors.safe_open(file, framework="pt") as f:
       for k in f.keys():
-        if "vision_tower." in k:
+        if "audio_tower." in k or "embed_audio." in k:
+          continue
+        if not include_vit and ("vision_tower." in k or "embed_vision." in k):
           continue
         params[k] = f.get_tensor(k)
 
@@ -961,7 +968,6 @@ def export_gemma4_lm_sbs(
   else:
     target_weight_type = configs.Type.kSFP
 
-  is_eg2 = model_specifier.startswith("embeddinggemma2-")
   writer = compression.SbsWriter(sbs_file)
   metadata = []
   scales = {}
@@ -977,7 +983,11 @@ def export_gemma4_lm_sbs(
     assert isinstance(data, torch.Tensor)
     data = data.to(torch.float32).numpy()
     data = np.array(data)
-    is_norm = "norm" in sbs_name or "_ns" in sbs_name
+    is_norm = (
+        "norm" in sbs_name
+        or "_ns" in sbs_name
+        or sbs_name.startswith(("vit_pr_", "vit_po_"))
+    )
     if is_norm:
       data = data - 1.0
 
@@ -1165,6 +1175,152 @@ def export_gemma4_lm_sbs(
           ("post_per_layer_input_norm.weight", (model_dim,), "post_ple_ns"),
       ):
         add_layer_tensor(i, ple_p + name, shape, sbs_name)
+
+  if include_vit:
+    vit_prefix = (
+        "model.vision_tower."
+        if "model.vision_tower.patch_embedder.input_proj.weight" in params
+        else "vision_tower."
+    )
+    embed_vision_prefix = (
+        "model.embed_vision."
+        if "model.embed_vision.embedding_projection.weight" in params
+        else "embed_vision."
+    )
+    img_emb = params.pop(f"{vit_prefix}patch_embedder.input_proj.weight")
+    vit_dim = img_emb.shape[0]
+    add_data(
+        f"{vit_prefix}patch_embedder.input_proj.weight",
+        img_emb,
+        (vit_dim, img_emb.shape[1]),
+        "img_emb_kernel",
+    )
+    pos_emb = params.pop(f"{vit_prefix}patch_embedder.position_embedding_table")
+    assert pos_emb.ndim in (2, 3), f"Unexpected pos_emb ndim: {pos_emb.shape}"
+    if pos_emb.ndim == 3:
+      assert pos_emb.shape[0] == 2 and pos_emb.shape[2] == vit_dim, (
+          f"Unexpected 3D pos_emb shape: {pos_emb.shape}, expected (2, P,"
+          f" {vit_dim})"
+      )
+      pos_emb = pos_emb.permute(1, 0, 2).reshape(-1, vit_dim)
+    else:
+      assert pos_emb.shape[1] == vit_dim, (
+          f"Unexpected 2D pos_emb shape: {pos_emb.shape}, expected (*,"
+          f" {vit_dim})"
+      )
+    add_data(
+        f"{vit_prefix}patch_embedder.position_embedding_table",
+        pos_emb,
+        (pos_emb.shape[0], vit_dim),
+        "img_pos_emb",
+    )
+    add_data(
+        f"{embed_vision_prefix}embedding_projection.weight",
+        params.pop(f"{embed_vision_prefix}embedding_projection.weight"),
+        (model_dim, vit_dim),
+        "img_head_kernel",
+    )
+    vit_num_layers = sum(
+        1
+        for k in params
+        if k.startswith(f"{vit_prefix}encoder.layers.")
+        and k.endswith("input_layernorm.weight")
+    )
+    assert vit_num_layers > 0, (
+        f"No ViT encoder layers found under prefix {vit_prefix!r}"
+    )
+
+    def pop_vit_linear(layer_idx, name):
+      base = f"{vit_prefix}encoder.layers.{layer_idx}.{name}"
+      if f"{base}.linear.weight" in params:
+        return params.pop(f"{base}.linear.weight")
+      return params.pop(f"{base}.weight")
+
+    for i in range(vit_num_layers):
+      vit_head_dim = params[
+          f"{vit_prefix}encoder.layers.{i}.self_attn.q_norm.weight"
+      ].shape[0]
+      q = pop_vit_linear(i, "self_attn.q_proj")
+      k = pop_vit_linear(i, "self_attn.k_proj")
+      v = pop_vit_linear(i, "self_attn.v_proj")
+      o = pop_vit_linear(i, "self_attn.o_proj")
+      assert q.shape[0] % vit_head_dim == 0, (
+          f"ViT layer {i}: q.shape[0]={q.shape[0]} not divisible by"
+          f" vit_head_dim={vit_head_dim}"
+      )
+      assert k.shape[0] % vit_head_dim == 0, (
+          f"ViT layer {i}: k.shape[0]={k.shape[0]} not divisible by"
+          f" vit_head_dim={vit_head_dim}"
+      )
+      assert k.shape == v.shape, (
+          f"ViT layer {i}: k.shape={k.shape} != v.shape={v.shape}"
+      )
+      vit_heads = q.shape[0] // vit_head_dim
+      vit_kv_heads = k.shape[0] // vit_head_dim
+      add_data(
+          f"{vit_prefix}encoder.layers.%d.self_attn.q_proj.weight",
+          q,
+          (vit_heads * vit_head_dim, vit_dim),
+          "vit_qkv1_w",
+          i,
+      )
+      k_r = k.reshape(vit_kv_heads, vit_head_dim, vit_dim)
+      v_r = v.reshape(vit_kv_heads, vit_head_dim, vit_dim)
+      kv = (
+          torch.stack((k_r, v_r), dim=0)
+          .transpose(0, 1)
+          .reshape(2 * vit_kv_heads * vit_head_dim, vit_dim)
+      )
+      add_data(
+          f"{vit_prefix}encoder.layers.%d.self_attn.kv_proj.weight",
+          kv,
+          (2 * vit_kv_heads * vit_head_dim, vit_dim),
+          "vit_qkv2_w",
+          i,
+      )
+      add_data(
+          f"{vit_prefix}encoder.layers.%d.self_attn.o_proj.weight",
+          o,
+          (vit_dim, vit_heads * vit_head_dim),
+          "vit_att_ein",
+          i,
+      )
+      gate = pop_vit_linear(i, "mlp.gate_proj")
+      up = pop_vit_linear(i, "mlp.up_proj")
+      down = pop_vit_linear(i, "mlp.down_proj")
+      assert gate.shape == up.shape, (
+          f"ViT layer {i}: gate.shape={gate.shape} != up.shape={up.shape}"
+      )
+      vit_hidden = gate.shape[0]
+      add_data(
+          f"{vit_prefix}encoder.layers.%d.mlp.gating_einsum.weight",
+          torch.stack([gate, up], dim=0),
+          (2, vit_hidden, vit_dim),
+          "vit_gate_ein",
+          i,
+      )
+      add_data(
+          f"{vit_prefix}encoder.layers.%d.mlp.down_proj.weight",
+          down,
+          (vit_dim, vit_hidden),
+          "vit_linear_w",
+          i,
+      )
+      for suffix, shape, sbs_name in (
+          ("input_layernorm.weight", (vit_dim,), "vit_pr_att"),
+          ("post_attention_layernorm.weight", (vit_dim,), "vit_po_att"),
+          ("pre_feedforward_layernorm.weight", (vit_dim,), "vit_pr_ff"),
+          ("post_feedforward_layernorm.weight", (vit_dim,), "vit_po_ff"),
+          ("self_attn.q_norm.weight", (vit_head_dim,), "vit_q_norm"),
+          ("self_attn.k_norm.weight", (vit_head_dim,), "vit_key_norm"),
+      ):
+        add_data(
+            f"{vit_prefix}encoder.layers.%d.{suffix}",
+            params.pop(f"{vit_prefix}encoder.layers.{i}.{suffix}"),
+            shape,
+            sbs_name,
+            i,
+        )
 
   if params:
     print(f"WARNING: leftover params not consumed: {list(params.keys())[:10]}")
@@ -1796,7 +1952,7 @@ def main(argv: Sequence[str]) -> None:
     )
   elif (
       model_specifier.startswith("gemma4-") and "-lm-" in model_specifier
-  ) or model_specifier.startswith("embeddinggemma2-lm-"):
+  ) or model_specifier.startswith("embeddinggemma2-"):
     export_gemma4_lm_sbs(
         model_specifier, load_path, tokenizer_file, metadata_file, sbs_file
     )
@@ -1817,7 +1973,7 @@ def main(argv: Sequence[str]) -> None:
     raise app.UsageError(
         f"Unsupported model_specifier {model_specifier!r}. Expected a "
         "'paligemma*', 'gemma3-*-lm-*', 'gemma4-*-lm-*', "
-        "'embeddinggemma2-lm-*', 'qwen3-*', or 't5gemma*' specifier."
+        "'embeddinggemma2-*', 'qwen3-*', or 't5gemma*' specifier."
     )
 
 

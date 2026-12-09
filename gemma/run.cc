@@ -88,6 +88,15 @@ std::string GetPrompt(const InferenceArgs& inference) {
   return GetPromptFromStream(std::cin, inference.verbosity, inference.eot_line);
 }
 
+// Returns whether the CLI should run an interactive stdin REPL loop.
+// Embedding models given `--image_file` without `--prompt` run a single
+// image-only embedding instead of blocking on stdin.
+static bool IsInteractiveRun(const ModelConfig& config,
+                             const InferenceArgs& inference) {
+  return inference.IsInteractive() &&
+         !(config.IsEmbedding() && !inference.image_file.path.empty());
+}
+
 // The main Read-Eval-Print Loop.
 void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
                MatMulEnv& env) {
@@ -166,8 +175,10 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
   while (true) {  // Loop until user quits.
     tokens_generated_this_turn = 0;
 
-    const std::string prompt_string = GetPrompt(inference);
-    const bool is_interactive = inference.IsInteractive();
+    const bool is_interactive = IsInteractiveRun(config, inference);
+    const std::string prompt_string =
+        inference.IsInteractive() && !is_interactive ? ""
+                                                     : GetPrompt(inference);
     if (is_interactive) {  // handle special commands:
       if (!std::cin) return;
 
@@ -192,6 +203,27 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
                                     .use_spinning = args.threading.spin};
     inference.CopyTo(runtime_config);
     std::vector<int> prompt;
+    if (config.IsEmbedding()) {
+      prompt.clear();
+      HWY_ASSERT(gemma.Tokenizer().Encode(prompt_string, &prompt));
+      if (IsEmbeddingGemma2(config.model)) {
+        if (have_image) {
+          prompt = gemma.ChatTemplate().WrapVLM(prompt, image_tokens.Rows());
+          runtime_config.image_tokens = &image_tokens;
+        }
+        prompt.insert(prompt.begin(), BOS_ID);
+        prompt.push_back(config.eos_id);
+      }
+      hwy::AlignedVector<float> embedding;
+      gemma.ComputeEmbedding(runtime_config, prompt, embedding, env);
+      std::cout << "[ Embedding: size " << embedding.size() << " ]\n";
+      for (size_t i = 0; i < embedding.size(); ++i) {
+        std::cout << embedding[i] << (i + 1 < embedding.size() ? " " : "\n");
+      }
+      if (!is_interactive) break;
+      continue;
+    }
+
     size_t prefix_end = 0;
     if (have_image) {
       prompt = WrapAndTokenize(gemma.Tokenizer(), gemma.ChatTemplate(),
@@ -222,24 +254,6 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
       for (int i = 0; i < prompt_size; ++i) {
         fprintf(stderr, "DDD TOKEN %3d: %6d\n", i, prompt[i]);
       }
-    }
-
-    if (config.IsEmbedding()) {
-      prompt.clear();
-      HWY_ASSERT(gemma.Tokenizer().Encode(prompt_string, &prompt));
-      if (IsEmbeddingGemma2(config.model)) {
-        prompt.insert(prompt.begin(), BOS_ID);
-        prompt.push_back(config.eos_id);
-      }
-      prompt_size = prompt.size();
-      hwy::AlignedVector<float> embedding;
-      gemma.ComputeEmbedding(runtime_config, prompt, embedding, env);
-      std::cout << "[ Embedding: size " << embedding.size() << " ]\n";
-      for (size_t i = 0; i < embedding.size(); ++i) {
-        std::cout << embedding[i] << (i + 1 < embedding.size() ? " " : "\n");
-      }
-      if (!is_interactive) break;
-      continue;
     }
 
     // Generate until EOS or max_generated_tokens.
@@ -290,7 +304,7 @@ void Run(const GemmaArgs& args) {
     ShowConfig(args, gemma.Config(), gemma.WeightReadMode(), ctx);
 
     // Skip the banner and instructions in non-interactive mode
-    if (inference.IsInteractive()) {
+    if (IsInteractiveRun(gemma.Config(), inference)) {
       std::string instructions =
           "*Usage*\n"
           "  Enter an instruction and press enter (%C resets conversation, "
