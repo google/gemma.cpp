@@ -106,6 +106,61 @@ TEST_P(KVEncodingTest, SizeChecks) {
                           qkv_dim, nullptr));
 }
 
+// Encoded tiles are often decoded in place from storage that is only
+// byte-aligned (e.g. a string view into a packed payload), so decoding must not
+// depend on the alignment of the source buffer.
+TEST_P(KVEncodingTest, DecodeFromUnalignedSourceMatchesAligned) {
+  const auto& param = GetParam();
+  const size_t tile_tokens = GetTileTokens(param.encoding);
+  constexpr size_t qkv_dim = 256;
+
+  DecodedTile original(qkv_dim, tile_tokens);
+  for (size_t i = 0; i < original.k.size(); ++i) {
+    original.k[i] = 0.25f * static_cast<float>(i % 7) - 0.75f;
+    original.v[i] = 0.5f * static_cast<float>(i % 5) - 1.0f;
+  }
+
+  const size_t tile_bytes = GetTileSizeBytes(param.encoding, qkv_dim).value();
+  hwy::AlignedVector<char> aligned(tile_bytes, 0);
+  ASSERT_TRUE(EncodeTile(param.encoding, original, qkv_dim,
+                         hwy::Span<char>(aligned.data(), aligned.size())));
+
+  DecodedTile expected(qkv_dim, tile_tokens);
+  ASSERT_TRUE(DecodeTile(param.encoding,
+                         hwy::Span<const char>(aligned.data(), aligned.size()),
+                         qkv_dim, &expected));
+
+  // Odd offsets from an aligned base break every multi-byte element alignment.
+  for (size_t offset : {size_t{1}, size_t{3}}) {
+    SCOPED_TRACE(offset);
+    hwy::AlignedVector<char> storage(tile_bytes + offset, 0);
+    char* unaligned = storage.data() + offset;
+    std::copy(aligned.begin(), aligned.end(), unaligned);
+
+    DecodedTile decoded(qkv_dim, tile_tokens);
+    ASSERT_TRUE(DecodeTile(param.encoding,
+                           hwy::Span<const char>(unaligned, tile_bytes),
+                           qkv_dim, &decoded));
+    EXPECT_EQ(decoded.k, expected.k);
+    EXPECT_EQ(decoded.v, expected.v);
+
+    // TranscodeTile reads `src_data` through DecodeTile, so it also accepts
+    // an unaligned source; the destination stays aligned.
+    hwy::AlignedVector<char> transcoded(tile_bytes, 0);
+    ASSERT_TRUE(TranscodeTile(
+        param.encoding, hwy::Span<const char>(unaligned, tile_bytes),
+        param.encoding, hwy::Span<char>(transcoded.data(), transcoded.size()),
+        qkv_dim));
+    DecodedTile transcoded_decoded(qkv_dim, tile_tokens);
+    ASSERT_TRUE(DecodeTile(
+        param.encoding,
+        hwy::Span<const char>(transcoded.data(), transcoded.size()), qkv_dim,
+        &transcoded_decoded));
+    EXPECT_EQ(transcoded_decoded.k, expected.k);
+    EXPECT_EQ(transcoded_decoded.v, expected.v);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllEncodings, KVEncodingTest,
     Values(EncodingTestCase{gcpp::KVEncoding::kF32, 1e-6f},

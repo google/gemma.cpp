@@ -20,6 +20,22 @@
 namespace gcpp {
 
 namespace {
+
+// Reads the `index`-th `T` from `base`, which may have any alignment. Encoded
+// tiles are often read straight from storage (e.g. a 1-byte-aligned string
+// view on the remote attention leaf), so decoders must not assume `alignof(T)`.
+// Compiles to a plain scalar load.
+template <typename T>
+HWY_INLINE T LoadUnaligned(const char* base, size_t index) {
+  T value;
+  hwy::CopyBytes<sizeof(T)>(base + index * sizeof(T), &value);
+  return value;
+}
+
+HWY_INLINE float LoadBF16AsF32(const char* base, size_t index) {
+  return hwy::ConvertScalarTo<float>(LoadUnaligned<gcpp::BF16>(base, index));
+}
+
 // Returns the required channel-group alignment for `qkv_dim`, or 0 for
 // unsupported encodings.
 size_t RequiredQkvDimAlignment(gcpp::KVEncoding encoding) {
@@ -400,12 +416,11 @@ void EncodeTileInt8VNNI(size_t qkv_dim, const DecodedTile& decoded,
 void DecodeTileInt8VNNI(size_t qkv_dim, hwy::Span<const char> encoded_tile_data,
                         DecodedTile* out) {
   const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
   const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
+  const char* k_scales =
+      reinterpret_cast<const char*>(v_data + kTileSize * qkv_dim);
+  const char* v_scales = k_scales + kTileSize * sizeof(gcpp::KV_microscale_t);
 
   auto KOffset_VNNI = [&](size_t dim, size_t token) {
     return (dim / 4) * kTileSize * 4 + token * 4 + (dim % 4);
@@ -417,50 +432,50 @@ void DecodeTileInt8VNNI(size_t qkv_dim, hwy::Span<const char> encoded_tile_data,
   DecodeTileWithFn(
       qkv_dim, out,
       [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(k_scales[token]);
-        return k_data[KOffset_VNNI(dim, token)] * scale;
+        return k_data[KOffset_VNNI(dim, token)] *
+               LoadBF16AsF32(k_scales, token);
       },
       [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
-        return v_data[VOffset_VNNI(dim, token)] * scale;
+        return v_data[VOffset_VNNI(dim, token)] *
+               LoadBF16AsF32(v_scales, token);
       });
 }
 
 void DecodeTileF32(bool transposed, size_t qkv_dim,
                    hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
-  const float* data = HWY_RCAST_ALIGNED(const float*, encoded_tile_data.data());
+  const char* data = encoded_tile_data.data();
   const size_t v_start = qkv_dim * kTileSize;
   DecodeTileWithFn(
       qkv_dim, out,
-      [&](size_t dim, size_t token)
-          HWY_ATTR { return data[KOffset(transposed, qkv_dim, dim, token)]; },
       [&](size_t dim, size_t token) HWY_ATTR {
-        return data[v_start + VOffset(transposed, qkv_dim, dim, token)];
+        return LoadUnaligned<float>(data,
+                                    KOffset(transposed, qkv_dim, dim, token));
+      },
+      [&](size_t dim, size_t token) HWY_ATTR {
+        return LoadUnaligned<float>(
+            data, v_start + VOffset(transposed, qkv_dim, dim, token));
       });
 }
 
 void DecodeTileBF16(bool transposed, size_t qkv_dim,
                     hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
-  const gcpp::BF16* data =
-      HWY_RCAST_ALIGNED(const gcpp::BF16*, encoded_tile_data.data());
+  const char* data = encoded_tile_data.data();
   const size_t v_start = qkv_dim * kTileSize;
   DecodeTileWithFn(
       qkv_dim, out,
       [&](size_t dim, size_t token) HWY_ATTR {
-        return hwy::ConvertScalarTo<float>(
-            data[KOffset(transposed, qkv_dim, dim, token)]);
+        return LoadBF16AsF32(data, KOffset(transposed, qkv_dim, dim, token));
       },
       [&](size_t dim, size_t token) HWY_ATTR {
-        return hwy::ConvertScalarTo<float>(
-            data[v_start + VOffset(transposed, qkv_dim, dim, token)]);
+        return LoadBF16AsF32(
+            data, v_start + VOffset(transposed, qkv_dim, dim, token));
       });
 }
 
 void DecodeTileBF16MatrixAccumulation(size_t qkv_dim,
                                       hwy::Span<const char> encoded_tile_data,
                                       DecodedTile* out) {
-  const gcpp::BF16* data =
-      HWY_RCAST_ALIGNED(const gcpp::BF16*, encoded_tile_data.data());
+  const char* data = encoded_tile_data.data();
   const size_t tile_size = out->tile_size;
   const size_t v_start = qkv_dim * tile_size;
   const size_t num_groups = tile_size / 8;
@@ -474,8 +489,8 @@ void DecodeTileBF16MatrixAccumulation(size_t qkv_dim,
         size_t token = g * 8 + t_in_g;
         for (size_t ch_in_g = 0; ch_in_g < 4; ++ch_in_g) {
           size_t dim = ch_g * 4 + ch_in_g;
-          out->k_elem(token, dim) = hwy::ConvertScalarTo<float>(
-              data[base_offset + t_in_g * 4 + ch_in_g]);
+          out->k_elem(token, dim) =
+              LoadBF16AsF32(data, base_offset + t_in_g * 4 + ch_in_g);
         }
       }
     }
@@ -495,7 +510,7 @@ void DecodeTileBF16MatrixAccumulation(size_t qkv_dim,
       size_t block_offset = g_t4 * 8 + c_prime * 4 + t_double_prime;
 
       size_t v_offset = sub_block * 32 + block_offset;
-      out->v_elem(t, c) = hwy::ConvertScalarTo<float>(data[v_start + v_offset]);
+      out->v_elem(t, c) = LoadBF16AsF32(data, v_start + v_offset);
     }
   }
 }
@@ -505,16 +520,15 @@ void DecodeTileInt8MatrixAccumulation(size_t qkv_dim,
                                       DecodedTile* out) {
   HWY_DASSERT(qkv_dim % 8 == 0);
   const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
   const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
+  const char* k_scales =
+      reinterpret_cast<const char*>(v_data + kTileSize * qkv_dim);
+  const char* v_scales = k_scales + kTileSize * sizeof(gcpp::KV_microscale_t);
 
   for (size_t token = 0; token < kTileSize; ++token) {
-    float scale_k = hwy::ConvertScalarTo<float>(k_scales[token]);
-    float scale_v = hwy::ConvertScalarTo<float>(v_scales[token]);
+    const float scale_k = LoadBF16AsF32(k_scales, token);
+    const float scale_v = LoadBF16AsF32(v_scales, token);
 
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       size_t k_offset = MatrixAccumulationOffset_Int8(qkv_dim, dim, token);
@@ -530,22 +544,21 @@ void DecodeTileInt8MatrixAccumulation(size_t qkv_dim,
 void DecodeTileInt8(bool transposed, size_t qkv_dim,
                     hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
   const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
   const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
+  const char* k_scales =
+      reinterpret_cast<const char*>(v_data + kTileSize * qkv_dim);
+  const char* v_scales = k_scales + kTileSize * sizeof(gcpp::KV_microscale_t);
 
   DecodeTileWithFn(
       qkv_dim, out,
       [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(k_scales[token]);
-        return k_data[KOffset(transposed, qkv_dim, dim, token)] * scale;
+        return k_data[KOffset(transposed, qkv_dim, dim, token)] *
+               LoadBF16AsF32(k_scales, token);
       },
       [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
-        return v_data[VOffset(transposed, qkv_dim, dim, token)] * scale;
+        return v_data[VOffset(transposed, qkv_dim, dim, token)] *
+               LoadBF16AsF32(v_scales, token);
       });
 }
 

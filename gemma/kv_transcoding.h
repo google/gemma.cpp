@@ -52,18 +52,23 @@ hwy::AlignedUniquePtr<char[]> AllocateEncodedTile(gcpp::KVEncoding encoding,
                                                   size_t qkv_dim);
 
 // Decodes a single tile's K and V data from its encoded byte buffer into
-// float32 using the specified encoding.
+// float32 using the specified encoding. `encoded_tile_data` may have any
+// alignment, so tiles can be decoded in place from storage.
 bool DecodeTile(gcpp::KVEncoding encoding,
                 hwy::Span<const char> encoded_tile_data, size_t qkv_dim,
                 DecodedTile* out);
 
 // Encodes a single tile's K and V data from standard float32 into the target
 // encoding. Returns false if the encoding is unsupported.
+// `out_encoded_tile_data` must be aligned to at least `alignof(float)`;
+// buffers from `AllocateEncodedTile` or `hwy::AlignedVector` qualify.
 bool EncodeTile(gcpp::KVEncoding encoding, const DecodedTile& decoded,
                 size_t qkv_dim, hwy::Span<char> out_encoded_tile_data);
 
 // Convenience utility to convert a tile directly from one encoding to another.
 // Return false if either encoding is unsupported or passed data is too small.
+// Alignment requirements are those of `DecodeTile` for `src_data` (none) and
+// `EncodeTile` for `dst_data`.
 bool TranscodeTile(gcpp::KVEncoding src_encoding,
                    hwy::Span<const char> src_data,
                    gcpp::KVEncoding dst_encoding, hwy::Span<char> dst_data,

@@ -592,8 +592,10 @@ HWY_INLINE void TileFlashAttentionSVBlockBF16(
   size_t num_tiles_in_block =
       (actual_steps * kBf16Lanes + KVCache::kTileSize - 1) / KVCache::kTileSize;
   for (size_t t = 0; t < num_tiles_in_block; ++t) {
-    const KV_T* tile_base = HWY_RCAST_ALIGNED(
-        const KV_T*, kvs[current_kv_idx].RowBytes(start_tile_idx + t));
+    // KV rows may be only byte-aligned (e.g. zero-copy from storage) and are
+    // read with LoadU, so do not assume `alignof(KV_T)`.
+    const KV_T* tile_base = reinterpret_cast<const KV_T*>(
+        kvs[current_kv_idx].RowBytes(start_tile_idx + t));
     v_ptrs[t] = tile_base + qkv_dim * 32;
   }
 
@@ -687,7 +689,7 @@ HWY_INLINE void TileFlashAttentionSVBlockBF16(
     size_t step_pos = position + step_idx * kBf16Lanes;
     size_t global_token_pos = step_pos - current_kv_start_offset;
     size_t tile_idx = global_token_pos / 32 - start_tile_idx;
-    step_v_tiles[step_idx] = HWY_RCAST_ALIGNED(const BF16*, v_ptrs[tile_idx]);
+    step_v_tiles[step_idx] = reinterpret_cast<const BF16*>(v_ptrs[tile_idx]);
     size_t t = step_pos % 32;
     size_t t_odd = t + kBf16Lanes / 2;
     step_offsets_even[step_idx] = (t / 16) * 64 + ((t % 16) / 4) * 8;
@@ -1114,11 +1116,11 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
         size_t tile_idx = (global_token_pos - kv_start_offset) / kTileSize;
         size_t token_in_tile = (global_token_pos - kv_start_offset) % kTileSize;
 
-        const int8_t* tile_base = HWY_RCAST_ALIGNED(
-            const int8_t*, kvs[kv_ptr_idx].RowBytes(tile_idx));
+        const int8_t* tile_base = reinterpret_cast<const int8_t*>(
+            kvs[kv_ptr_idx].RowBytes(tile_idx));
         const int8_t* v_tile_base = tile_base + qkv_dim * kTileSize;
         const BF16* scales =
-            HWY_RCAST_ALIGNED(const BF16*, v_tile_base + qkv_dim * kTileSize);
+            reinterpret_cast<const BF16*>(v_tile_base + qkv_dim * kTileSize);
         const BF16* v_scales = scales + kTileSize;
 
         group_infos[g] = {v_scales, v_tile_base, token_in_tile};
@@ -1149,7 +1151,7 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
 
       const size_t current_pos = macro_tile_start_pos + step_idx * kBf16Lanes;
       const KV_T* tile_base =
-          HWY_RCAST_ALIGNED(const KV_T*, kvs[current_kv_idx].RowBytes(s_idx));
+          reinterpret_cast<const KV_T*>(kvs[current_kv_idx].RowBytes(s_idx));
 
       const Q_T* q_group = q_base + query_idx * qkv_dim;
 
@@ -1210,8 +1212,7 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
       if constexpr (IsInt8<KV_T>()) {
         const size_t token_in_tile = current_pos % 32;
         const BF16* microscaling_scales_k =
-            HWY_RCAST_ALIGNED(const BF16*,
-                              tile_base + 2 * qkv_dim * kTileSize) +
+            reinterpret_cast<const BF16*>(tile_base + 2 * qkv_dim * kTileSize) +
             token_in_tile;
 
         const hn::Vec<DBF> v_sk_bf16 = hn::LoadU(dbf, microscaling_scales_k);

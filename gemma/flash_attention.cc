@@ -1180,8 +1180,10 @@ static HWY_INLINE void ComputeQKMacroTile(
             x_5_p_0, x_5_p_1, x_6_p_0, x_6_p_1, x_7_p_0, x_7_p_1);
       } else if constexpr (IsInt8<Q_T>()) {
         const int8_t* k_transposed_tile =
-            HWY_RCAST_ALIGNED(const int8_t*, tile_base);
-        const int32_t* k_sums = HWY_RCAST_ALIGNED(const int32_t*,
+            reinterpret_cast<const int8_t*>(tile_base);
+        // KV rows may be only byte-aligned (e.g. zero-copy from storage);
+        // `k_sums` is read with LoadU, so do not assume `alignof(int32_t)`.
+        const int32_t* k_sums = reinterpret_cast<const int32_t*>(
             k_transposed_tile + qkv_dim * 2 * kTileSize +
             kTileSize * 2 * sizeof(BF16));
         const int8_t* k_ptr = k_transposed_tile + pos_in_tile * 4;
