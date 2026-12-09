@@ -561,12 +561,10 @@ template <int kNumQueries, size_t kRegBytes,
           typename DBF_T = hn::Repartition<hwy::bfloat16_t, DF_T>,
           typename KV_T>
 HWY_INLINE void TileFlashAttentionSVBlockBF16(
-    size_t q_base_idx, size_t position, size_t current_kv_start_offset,
-    size_t current_kv_idx, size_t actual_steps, size_t qkv_dim,
-    const float* HWY_RESTRICT scales_old,
+    size_t q_base_idx, const KV_T* const* HWY_RESTRICT block_tiles,
+    size_t actual_steps, size_t qkv_dim, const float* HWY_RESTRICT scales_old,
     const float* HWY_RESTRICT q_scales_new,
-    const float* HWY_RESTRICT softmax_buf,
-    const hwy::Span<const MatPtrT<KV_T>>& kvs, float* HWY_RESTRICT att_out,
+    const float* HWY_RESTRICT softmax_buf, float* HWY_RESTRICT att_out,
     size_t att_out_stride) {
   namespace hn = hwy::HWY_NAMESPACE;
   using BF16 = hwy::bfloat16_t;
@@ -580,22 +578,7 @@ HWY_INLINE void TileFlashAttentionSVBlockBF16(
   constexpr size_t kBf16Lanes = kRegBytes / sizeof(BF16);
   constexpr size_t kBlockSize = kArmBlockSizeBf16;
 
-  using KV_PTR_T = const KV_T*;
-  // Dynamically scale the tile pointer buffer with the block size.
-  constexpr size_t kMaxTiles =
-      (kBlockSize + KVCache::kTileSize - 1) / KVCache::kTileSize;
-  KV_PTR_T v_ptrs[kMaxTiles];
-  size_t start_tile_idx =
-      (position - current_kv_start_offset) / KVCache::kTileSize;
-
-  // Optimized tile pointer loading
-  size_t num_tiles_in_block =
-      (actual_steps * kBf16Lanes + KVCache::kTileSize - 1) / KVCache::kTileSize;
-  for (size_t t = 0; t < num_tiles_in_block; ++t) {
-    const KV_T* tile_base = HWY_RCAST_ALIGNED(
-        const KV_T*, kvs[current_kv_idx].RowBytes(start_tile_idx + t));
-    v_ptrs[t] = tile_base + qkv_dim * 32;
-  }
+  constexpr size_t kTileSize = KVCache::kTileSize;
 
   // Pre-pack Q into BF16 to avoid scaling and demoting in the inner loop.
   constexpr size_t kNumPackedVectors = ((kNumQueries + 1) / 2) * 2;
@@ -684,11 +667,14 @@ HWY_INLINE void TileFlashAttentionSVBlockBF16(
   for (size_t step_idx = 0; step_idx < actual_steps; ++step_idx) {
     step_q_ptrs[step_idx] =
         q_packed + step_idx * kNumPackedVectors * kBf16Lanes;
-    size_t step_pos = position + step_idx * kBf16Lanes;
-    size_t global_token_pos = step_pos - current_kv_start_offset;
-    size_t tile_idx = global_token_pos / 32 - start_tile_idx;
-    step_v_tiles[step_idx] = HWY_RCAST_ALIGNED(const BF16*, v_ptrs[tile_idx]);
-    size_t t = step_pos % 32;
+    // Blocks start on tile boundaries, so the step's tile and in-tile offset
+    // follow from its offset within the block.
+    const size_t token_in_block = step_idx * kBf16Lanes;
+    // V follows K^T in each tile.
+    step_v_tiles[step_idx] =
+        HWY_RCAST_ALIGNED(const BF16*, block_tiles[token_in_block / kTileSize] +
+                                           qkv_dim * kTileSize);
+    size_t t = token_in_block % kTileSize;
     size_t t_odd = t + kBf16Lanes / 2;
     step_offsets_even[step_idx] = (t / 16) * 64 + ((t % 16) / 4) * 8;
     step_offsets_odd[step_idx] = (t_odd / 16) * 64 + ((t_odd % 16) / 4) * 8;
@@ -830,15 +816,12 @@ template <int kNumQueries, size_t kRegBytes,
           typename DBF_T = hn::Repartition<hwy::bfloat16_t, DF_T>,
           typename KV_T>
 HWY_INLINE void TileFlashAttentionSVBlock(
-    size_t q_base_idx, size_t position, size_t current_kv_start_offset,
-    size_t current_kv_idx, size_t actual_steps, size_t qkv_dim,
-    const float* HWY_RESTRICT scales_old,
+    size_t q_base_idx, const KV_T* const* HWY_RESTRICT block_tiles,
+    size_t actual_steps, size_t qkv_dim, const float* HWY_RESTRICT scales_old,
     const float* HWY_RESTRICT q_scales_new,
-    const float* HWY_RESTRICT softmax_buf,
-    const hwy::Span<const MatPtrT<KV_T>>& kvs,
-    float* HWY_RESTRICT att_out, size_t att_out_stride,
-    const GroupInfo* group_infos = nullptr, size_t num_groups = 0,
-    const uint8_t* HWY_RESTRICT q_weights_pre = nullptr,
+    const float* HWY_RESTRICT softmax_buf, float* HWY_RESTRICT att_out,
+    size_t att_out_stride, const GroupInfo* group_infos = nullptr,
+    size_t num_groups = 0, const uint8_t* HWY_RESTRICT q_weights_pre = nullptr,
     const float* HWY_RESTRICT w_scales_pre = nullptr) {
   if constexpr (IsInt8<KV_T>()) {
     TileFlashAttentionSVBlockInt8<kNumQueries>(
@@ -846,9 +829,8 @@ HWY_INLINE void TileFlashAttentionSVBlock(
         num_groups, q_weights_pre, w_scales_pre);
   } else {
     TileFlashAttentionSVBlockBF16<kNumQueries, kRegBytes, DF_T, DBF_T, KV_T>(
-        q_base_idx, position, current_kv_start_offset, current_kv_idx,
-        actual_steps, qkv_dim, scales_old, q_scales_new, softmax_buf, kvs,
-        att_out, att_out_stride);
+        q_base_idx, block_tiles, actual_steps, qkv_dim, scales_old,
+        q_scales_new, softmax_buf, att_out, att_out_stride);
   }
 }
 
@@ -975,8 +957,8 @@ struct MatrixAccumulationWorkspaceLayout {
   size_t softmax_offset, q_weights_offset, w_scales_offset;
   size_t total_bytes;
 
-  constexpr MatrixAccumulationWorkspaceLayout(size_t q_count,
-                                              size_t block_size, bool is_int8)
+  constexpr MatrixAccumulationWorkspaceLayout(size_t q_count, size_t block_size,
+                                              bool is_int8)
       : softmax_count(q_count * block_size),
         q_weights_count(is_int8 ? (block_size / 8) * kNumQuantizedPackets * 16
                                 : 0),
@@ -1077,45 +1059,37 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
     hwy::ZeroBytes(w_scales_buf.data(), w_scales_buf.size() * sizeof(float));
   }
 
-  size_t current_kv_idx = 0;
-  size_t current_kv_start_offset = 0;
+  // Tile pointers of the current block, gathered forward-only.
+  static_assert(kBlockSize % kTileSize == 0);
+  constexpr size_t kBlockTiles = kBlockSize / kTileSize;
+  const KV_T* block_tiles[kBlockTiles];
+  size_t kv_chunk = 0;
+  size_t kv_row = 0;
   size_t position = 0;
 
   while (position <= largest_last_pos) {
     std::fill(softmax_buf.begin(), softmax_buf.end(), kMaskedLogitVal);
     size_t remaining_tokens = largest_last_pos - position + 1;
 
-    while (position - current_kv_start_offset >=
-           kvs[current_kv_idx].Rows() * KVCache::kTileSize) {
-      current_kv_start_offset +=
-          kvs[current_kv_idx].Rows() * KVCache::kTileSize;
-      current_kv_idx++;
-    }
-    size_t kv_rows = kvs[current_kv_idx].Rows() * KVCache::kTileSize;
-    size_t kv_remaining = kv_rows - (position - current_kv_start_offset);
-
+    // Blocks start at multiples of kBlockSize, hence on tile boundaries, and
+    // may cross chunk boundaries of `kvs`.
     size_t actual_block_size =
         std::min(kBlockSize, hwy::RoundUpTo(remaining_tokens, kBf16Lanes));
-    actual_block_size = std::min(actual_block_size, kv_remaining);
+    // Only the final block can be partial; it gathers just the tiles it uses.
+    // Tiles past the end of `kvs` clamp to its last tile.
+    GatherKVTiles(kvs, kv_chunk, kv_row,
+                  hwy::Span<const KV_T*>(
+                      block_tiles, hwy::DivCeil(actual_block_size, kTileSize)));
 
     size_t actual_steps = actual_block_size / kBf16Lanes;
     const size_t num_groups = actual_block_size / 8;
     HWY_ALIGN GroupInfo group_infos[kBlockSize / 8];
     if constexpr (IsInt8<KV_T>()) {
       for (size_t g = 0; g < num_groups; ++g) {
-        size_t global_token_pos = position + g * 8;
-        size_t kv_ptr_idx = current_kv_idx;
-        size_t kv_start_offset = current_kv_start_offset;
-        while (global_token_pos - kv_start_offset >=
-               kvs[kv_ptr_idx].Rows() * kTileSize) {
-          kv_start_offset += kvs[kv_ptr_idx].Rows() * kTileSize;
-          kv_ptr_idx++;
-        }
-        size_t tile_idx = (global_token_pos - kv_start_offset) / kTileSize;
-        size_t token_in_tile = (global_token_pos - kv_start_offset) % kTileSize;
-
+        const size_t token_in_block = g * 8;
+        const size_t token_in_tile = token_in_block % kTileSize;
         const int8_t* tile_base = HWY_RCAST_ALIGNED(
-            const int8_t*, kvs[kv_ptr_idx].RowBytes(tile_idx));
+            const int8_t*, block_tiles[token_in_block / kTileSize]);
         const int8_t* v_tile_base = tile_base + qkv_dim * kTileSize;
         const BF16* scales =
             HWY_RCAST_ALIGNED(const BF16*, v_tile_base + qkv_dim * kTileSize);
@@ -1144,12 +1118,9 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
       }
 
       size_t tile = step_idx / kStepsPerTile;
-      size_t s_idx =
-          (position - current_kv_start_offset) / KVCache::kTileSize + tile;
 
       const size_t current_pos = macro_tile_start_pos + step_idx * kBf16Lanes;
-      const KV_T* tile_base =
-          HWY_RCAST_ALIGNED(const KV_T*, kvs[current_kv_idx].RowBytes(s_idx));
+      const KV_T* tile_base = block_tiles[tile];
 
       const Q_T* q_group = q_base + query_idx * qkv_dim;
 
@@ -1358,10 +1329,9 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
           ws_ptr = w_scales_buf.data();
         }
         TileFlashAttentionSVBlock<kNumQueries, kRegBytes, DF, DBF>(
-            q_base_idx, position, current_kv_start_offset, current_kv_idx,
-            actual_steps, qkv_dim, scales_old, q_scales_new, softmax_buf.data(),
-            kvs, att_out.Row(0), att_out.Stride(), gi_ptr, n_groups, qw_ptr,
-            ws_ptr);
+            q_base_idx, block_tiles, actual_steps, qkv_dim, scales_old,
+            q_scales_new, softmax_buf.data(), att_out.Row(0), att_out.Stride(),
+            gi_ptr, n_groups, qw_ptr, ws_ptr);
       };
 
       if (actual_q_count >= 8) {

@@ -1114,8 +1114,7 @@ static HWY_INLINE void QDotKTilexUpTo8TransposedKDoubleWidthBF16(
 template <int kNumQueriesPerLoop, typename KV_T, typename Q_T, class DF,
           class DU>
 static HWY_INLINE void ComputeQKMacroTile(
-    DF df, DU du, const hwy::Span<const MatPtrT<KV_T>>& kvs,
-    size_t current_kv_idx, size_t current_kv_start_offset,
+    DF df, DU du, const KV_T* const* HWY_RESTRICT kv_tiles,
     const Q_T* HWY_RESTRICT q_base, size_t qkv_dim, size_t q_count,
     size_t position, size_t actual_block_size, size_t step_size,
     const size_t* HWY_RESTRICT min_start_pos_per_group,
@@ -1129,25 +1128,9 @@ static HWY_INLINE void ComputeQKMacroTile(
   for (size_t step_idx = 0; step_idx < actual_steps; ++step_idx) {
     size_t step_pos = position + step_idx * step_size;
 
-    size_t kv_idx = current_kv_idx;
-    size_t kv_offset = current_kv_start_offset;
-    // Check and shift KV chunks continuously
-    while (kv_idx + 1 < kvs.size() &&
-           step_pos - kv_offset >= kvs[kv_idx].Rows() * kTileSize) {
-      kv_offset += kvs[kv_idx].Rows() * kTileSize;
-      kv_idx++;
-    }
-
-    size_t tile_idx = (step_pos - kv_offset) / kTileSize;
-    // Cap to valid bounds in case step_pos exceeds the total allocated KV
-    // caches
-    if (tile_idx >= kvs[kv_idx].Rows()) {
-      tile_idx = kvs[kv_idx].Rows() - 1;
-    }
-
     const size_t pos_in_tile = step_pos % kTileSize;
     const KV_T* tile_base =
-        reinterpret_cast<const KV_T*>(kvs[kv_idx].RowBytes(tile_idx));
+        kv_tiles[step_pos / kTileSize - position / kTileSize];
 
     auto process_q_bundle = [&]<int kNumQueries>(size_t query_idx) HWY_ATTR {
       size_t loop_idx = query_idx / kNumQueriesPerLoop;
@@ -1481,8 +1464,7 @@ using FlashStepBufT = hwy::If<
 template <int kNumQueries, int kNumQueriesPerLoop, typename KV_T, typename Q_T,
           class DF, class DU>
 static HWY_INLINE void ComputeSoftmaxAndSVBundle(
-    DF df, DU du, const hwy::Span<const MatPtrT<KV_T>>& kvs,
-    size_t current_kv_idx, size_t current_kv_start_offset, size_t q_base_idx,
+    DF df, DU du, const KV_T* const* HWY_RESTRICT kv_tiles, size_t q_base_idx,
     size_t actual_q_count, size_t qkv_dim, const float* HWY_RESTRICT q_scales,
     size_t position, size_t actual_block_size, size_t step_size, float att_cap,
     float one_over_cap, const size_t* HWY_RESTRICT start_pos_per_query,
@@ -1491,8 +1473,7 @@ static HWY_INLINE void ComputeSoftmaxAndSVBundle(
     const size_t* HWY_RESTRICT max_last_pos_per_group,
     const float* HWY_RESTRICT softmax_buf_ptr, float* HWY_RESTRICT max_logits,
     float* HWY_RESTRICT exp_denominator_sums, MatPtrT<float>& att_out,
-    size_t kBlockSize,
-    FlashStepBufT<Q_T>* HWY_RESTRICT step_consts_buf,
+    size_t kBlockSize, FlashStepBufT<Q_T>* HWY_RESTRICT step_consts_buf,
     const KV_T** HWY_RESTRICT step_v_tiles,
     const BF16** HWY_RESTRICT step_microscaling_v_ptrs,
     const BF16** HWY_RESTRICT step_microscaling_k_ptrs,
@@ -1516,23 +1497,9 @@ static HWY_INLINE void ComputeSoftmaxAndSVBundle(
 
   for (size_t step_idx = 0; step_idx < actual_steps; ++step_idx) {
     size_t step_pos = position + step_idx * step_size;
-    size_t kv_idx = current_kv_idx;
-    size_t kv_offset = current_kv_start_offset;
-    // Check and shift KV chunks continuously
-    while (kv_idx + 1 < kvs.size() &&
-           step_pos - kv_offset >= kvs[kv_idx].Rows() * kTileSize) {
-      kv_offset += kvs[kv_idx].Rows() * kTileSize;
-      kv_idx++;
-    }
-
-    size_t tile_idx = (step_pos - kv_offset) / kTileSize;
-    if (tile_idx >= kvs[kv_idx].Rows()) {
-      tile_idx = kvs[kv_idx].Rows() - 1;
-    }
-
     size_t pos_in_tile = step_pos % kTileSize;
     const KV_T* tile_base =
-        reinterpret_cast<const KV_T*>(kvs[kv_idx].RowBytes(tile_idx));
+        kv_tiles[step_pos / kTileSize - position / kTileSize];
     step_v_tiles[step_idx] =
         tile_base + qkv_dim * kTileSize + pos_in_tile * qkv_dim;
 
@@ -1766,32 +1733,49 @@ HWY_NOINLINE void TileFlashAttentionReturnExpSumsAndMaxLogitsImpl(
   size_t position = base_pos + num_skipped_sub_tiles * step_size;
   [[maybe_unused]] float one_over_cap = 1.0f / att_cap;
 
-  size_t current_kv_start_offset = 0;
-  size_t current_kv_idx = 0;
+  // Tile pointers of the current block, gathered forward-only. A block that
+  // starts mid-tile spans one extra tile, which it shares with the next block.
+  static_assert(kBlockSize % kTileSize == 0);
+  constexpr size_t kBlockTiles = kBlockSize / kTileSize;
+  const size_t first_tile = position / kTileSize;
+  const bool unaligned_start = position % kTileSize != 0;
+  const size_t tiles_per_block = kBlockTiles + unaligned_start;
+  const KV_T* block_tiles[kBlockTiles + 1] = {};
+  size_t kv_chunk = 0;
+  size_t kv_row = first_tile;
 
   while (position <= largest_last_pos) {
     std::fill(softmax_buf_ptr, softmax_buf_ptr + padded_q_count * kBlockSize,
               kMaskedLogitVal);
 
+    // A block that starts mid-tile shares its first tile with the last tile of
+    // the previous block, so copy that pointer and gather only the new tiles.
+    // Otherwise, the gather overwrites `block_tiles[0]`. Tiles past the end of
+    // `kvs` clamp to its last tile.
+    const bool reuse_first =
+        unaligned_start && position / kTileSize != first_tile;
+    block_tiles[0] = block_tiles[kBlockTiles];
+    GatherKVTiles(kvs, kv_chunk, kv_row,
+                  hwy::Span<const KV_T*>(block_tiles + reuse_first,
+                                         tiles_per_block - reuse_first));
+
     // Call precisely with kBlockSize and allow bounded logic inside macros
     // instead of manually chunking
     ComputeQKMacroTile<kNumQueriesPerLoop>(
-        df, du, kvs, current_kv_idx, current_kv_start_offset, q_base, qkv_dim,
-        q_count, position, kBlockSize, step_size,
-        min_start_pos_per_group.data(), max_last_pos_per_group.data(),
-        softmax_buf_ptr, kBlockSize, position);
+        df, du, block_tiles, q_base, qkv_dim, q_count, position, kBlockSize,
+        step_size, min_start_pos_per_group.data(),
+        max_last_pos_per_group.data(), softmax_buf_ptr, kBlockSize, position);
 
     auto dispatch_sv = [&]<int kQ>(size_t q_base_idx,
                                    size_t actual_q_count) HWY_ATTR {
       ComputeSoftmaxAndSVBundle<kQ, kNumQueriesPerLoop, KV_T, Q_T>(
-          df, du, kvs, current_kv_idx, current_kv_start_offset, q_base_idx,
-          actual_q_count, qkv_dim, q_scales.data(), position, kBlockSize,
-          step_size, att_cap, one_over_cap, start_pos_per_query.data(),
-          last_pos_per_query.data(), min_start_pos_per_group.data(),
-          max_last_pos_per_group.data(), softmax_buf_ptr, max_logits,
-          exp_denominator_sums, att_out, kBlockSize, step_consts_buf,
-          step_v_tiles, step_microscaling_v_ptrs, step_microscaling_k_ptrs,
-          step_q_scales_s_ptrs, step_q_scales_s_buf);
+          df, du, block_tiles, q_base_idx, actual_q_count, qkv_dim,
+          q_scales.data(), position, kBlockSize, step_size, att_cap,
+          one_over_cap, start_pos_per_query.data(), last_pos_per_query.data(),
+          min_start_pos_per_group.data(), max_last_pos_per_group.data(),
+          softmax_buf_ptr, max_logits, exp_denominator_sums, att_out,
+          kBlockSize, step_consts_buf, step_v_tiles, step_microscaling_v_ptrs,
+          step_microscaling_k_ptrs, step_q_scales_s_ptrs, step_q_scales_s_buf);
     };
     size_t q_base_idx = 0;
 
@@ -1825,12 +1809,6 @@ HWY_NOINLINE void TileFlashAttentionReturnExpSumsAndMaxLogitsImpl(
     }
 
     position += kBlockSize;
-    while (position <= largest_last_pos && current_kv_idx + 1 < kvs.size() &&
-           position - current_kv_start_offset >=
-               kvs[current_kv_idx].Rows() * kTileSize) {
-      current_kv_start_offset += kvs[current_kv_idx].Rows() * kTileSize;
-      current_kv_idx++;
-    }
   }
 }
 

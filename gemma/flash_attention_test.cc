@@ -887,13 +887,13 @@ struct TiledFlashAttentionTestSetup {
 
   TiledFlashAttentionTestSetup(gcpp::KVEncoding kv_encoding,
                                TiledTestKernel kernel_type, size_t num_queries,
-                               ThreadingContext& ctx)
+                               ThreadingContext& ctx, size_t seq_len = kSeqLen)
       : kernel_type(kernel_type),
         num_queries(num_queries),
         kv("kv",
-           Extents2D(hwy::DivCeil(kSeqLen, gcpp::KVCache::kTileSize),
-                     *gcpp::GetTileSizeBytes(kv_encoding, kQkvDim) /
-                         sizeof(KV_T)),
+           Extents2D(
+               hwy::DivCeil(seq_len, gcpp::KVCache::kTileSize),
+               *gcpp::GetTileSizeBytes(kv_encoding, kQkvDim) / sizeof(KV_T)),
            ctx.allocator, MatPadding::kPacked),
         q_f32(PopulateTestQueries(num_queries, kQkvDim,
                                   TestDataDistribution::kGaussian)),
@@ -933,11 +933,11 @@ struct TiledFlashAttentionTestSetup {
       switch (i % 4) {
         case 0:  // Full range.
           start_pos[i] = 0;
-          last_pos[i] = kSeqLen - 1;
+          last_pos[i] = seq_len - 1;
           break;
         case 1:  // Late start: inactive in the first block.
           start_pos[i] = 300;
-          last_pos[i] = kSeqLen - 1;
+          last_pos[i] = seq_len - 1;
           break;
         case 2:  // Early end: inactive in the later blocks.
           start_pos[i] = 0;
@@ -954,12 +954,14 @@ struct TiledFlashAttentionTestSetup {
   // Runs the kernel for `q_count` queries starting at `first_q`, with the
   // given per-query ranges, updating att_out, exp_sums and max_logits in place.
   // The matrix accumulation kernels pack queries in pairs, so they only support
-  // running all queries at once.
+  // running all queries at once. `kvs` defaults to the whole KV cache as one
+  // matrix.
   void Run(size_t first_q, size_t q_count, hwy::Span<const size_t> starts,
            hwy::Span<const size_t> lasts, MatPtrT<float>& att_out,
            float* exp_sums, float* max_logits,
-           hwy::AlignedVector<uint8_t>* workspace) const {
-    const hwy::Span<const MatPtr> kvs(&kv, 1);
+           hwy::AlignedVector<uint8_t>* workspace,
+           hwy::Span<const MatPtr> kvs = {}) const {
+    if (kvs.empty()) kvs = hwy::Span<const MatPtr>(&kv, 1);
     const hwy::Span<const float> scales(q_scales.data() + first_q, q_count);
     switch (kernel_type) {
       case TiledTestKernel::kF32:
@@ -1273,6 +1275,129 @@ void TestTiledFlashAttentionMatrixAccumulationChainedCalls() {
   RunTiledFlashAttentionChainingTest<int8_t>(
       gcpp::KVEncoding::kInt8MatrixAccumulation,
       TiledTestKernel::kMatrixAccumulationInt8, "Int8MAkv_Int8q", 5e-3f);
+}
+
+// The KV cache may be passed as several chunks whose rows (tiles) together form
+// the token sequence. Splitting the cache at tile boundaries that do not align
+// with kernel blocks must give bitwise the same result as one chunk, for both
+// tile-aligned and mid-tile [start, last] ranges.
+template <typename KV_T>
+void RunTiledFlashAttentionSplitKVTest(gcpp::KVEncoding kv_encoding,
+                                       TiledTestKernel kernel_type,
+                                       const char* name, float chain_tol) {
+  using Setup = TiledFlashAttentionTestSetup<KV_T>;
+  constexpr size_t kQkvDim = Setup::kQkvDim;
+  // Spans many kernel blocks (64 to 512 tokens, depending on kernel and
+  // target), so tile gathering continues across blocks and chunks.
+  constexpr size_t kLongSeqLen = 1500;
+  constexpr float kInitMax = -std::numeric_limits<float>::max() / 2.0f;
+  ThreadingArgs threading_args;
+  ThreadingContext ctx(threading_args);
+  for (size_t num_queries : {size_t{16}, size_t{15}}) {
+    const Setup setup(kv_encoding, kernel_type, num_queries, ctx, kLongSeqLen);
+    const size_t num_tiles = setup.kv.Rows();
+    const size_t padded_queries = hwy::RoundUpTo(num_queries, 16);
+
+    // Mid-tile start (50 % 32 == 18): in the generic kernel, every block then
+    // shares its first tile with the last tile of the previous block.
+    typename Setup::PosVec mid_tile_starts = setup.start_pos;
+    for (size_t& s : mid_tile_starts) {
+      s = std::max(s, size_t{50});
+    }
+
+    // Cross-check the single call against 3 chained calls over sub-ranges, to
+    // catch an off-by-one in per-block tile gathering that would affect
+    // single-chunk and split-KV runs identically.
+    auto single_chunk_kernel =
+        [&](hwy::Span<const size_t> starts, hwy::Span<const size_t> lasts,
+            MatPtrT<float>& att_out, float* exp_sums, float* max_logits,
+            hwy::AlignedVector<uint8_t>* workspace) {
+          setup.Run(0, num_queries, starts, lasts, att_out, exp_sums,
+                    max_logits, workspace);
+        };
+    CheckChainedCallsMatchSingleCall(single_chunk_kernel, ctx, num_queries,
+                                     kQkvDim,
+                                     hwy::Span<const size_t>(mid_tile_starts),
+                                     hwy::Span<const size_t>(setup.last_pos),
+                                     /*num_chunks=*/3, name, chain_tol);
+
+    // Uneven splits, and one chunk per tile.
+    std::vector<std::vector<size_t>> splits = {{3, 1, 7}, {}};
+    splits.back().assign(num_tiles, 1);
+    for (const auto& starts : {setup.start_pos, mid_tile_starts}) {
+      auto run = [&](hwy::Span<const MatPtr> kvs, MatPtrT<float>& att_out,
+                     std::vector<float>& exp_sums,
+                     std::vector<float>& max_logits) {
+        ZeroInit(att_out);
+        exp_sums.assign(padded_queries, 0.0f);
+        max_logits.assign(padded_queries, kInitMax);
+        hwy::AlignedVector<uint8_t> workspace(size_t{1} << 20, 0xFF);
+        setup.Run(0, num_queries, hwy::Span<const size_t>(starts),
+                  hwy::Span<const size_t>(setup.last_pos), att_out,
+                  exp_sums.data(), max_logits.data(), &workspace, kvs);
+      };
+
+      MatStorageT<float> ref_out("ref_out", Extents2D(num_queries, kQkvDim),
+                                 ctx.allocator, MatPadding::kPacked);
+      std::vector<float> ref_exp_sums, ref_max_logits;
+      run(hwy::Span<const MatPtr>(&setup.kv, 1), ref_out, ref_exp_sums,
+          ref_max_logits);
+
+      for (const std::vector<size_t>& split : splits) {
+        std::vector<MatPtr> kvs;
+        size_t first = 0;
+        for (size_t i = 0; first < num_tiles; ++i) {
+          const size_t rows = HWY_MIN(i < split.size() ? split[i] : num_tiles,
+                                      num_tiles - first);
+          MatPtr view = setup.kv;
+          view.OverrideRows(rows);
+          view.SetPtr(const_cast<uint8_t*>(setup.kv.RowBytes(first)),
+                      setup.kv.Stride());
+          kvs.push_back(view);
+          first += rows;
+        }
+
+        MatStorageT<float> out("out", Extents2D(num_queries, kQkvDim),
+                               ctx.allocator, MatPadding::kPacked);
+        std::vector<float> exp_sums, max_logits;
+        run(hwy::Span<const MatPtr>(kvs.data(), kvs.size()), out, exp_sums,
+            max_logits);
+        for (size_t q = 0; q < num_queries; ++q) {
+          EXPECT_EQ(exp_sums[q], ref_exp_sums[q])
+              << name << " chunks=" << kvs.size() << " q=" << q;
+          EXPECT_EQ(max_logits[q], ref_max_logits[q])
+              << name << " chunks=" << kvs.size() << " q=" << q;
+          for (size_t d = 0; d < kQkvDim; ++d) {
+            ASSERT_EQ(out.Row(q)[d], ref_out.Row(q)[d])
+                << name << " chunks=" << kvs.size() << " q=" << q << " d=" << d;
+          }
+        }
+      }
+    }
+  }
+}
+
+void TestTiledFlashAttentionSplitKV() {
+  RunTiledFlashAttentionSplitKVTest<float>(
+      gcpp::KVEncoding::kF32, TiledTestKernel::kF32, "F32kv_F32q", 1e-4f);
+  RunTiledFlashAttentionSplitKVTest<BF16>(
+      gcpp::KVEncoding::kBF16TwoTranspositions, TiledTestKernel::kBF16,
+      "BF16TTkv_BF16q", 5e-3f);
+  RunTiledFlashAttentionSplitKVTest<int8_t>(
+      gcpp::KVEncoding::kInt8TwoTranspositions, TiledTestKernel::kInt16,
+      "Int8TTkv_Int16q", 5e-3f);
+  RunTiledFlashAttentionSplitKVTest<int8_t>(
+      gcpp::KVEncoding::kInt8VNNITwoTranspositions, TiledTestKernel::kInt8,
+      "Int8VNNIkv_Uint8q", 5e-3f);
+  const hn::ScalableTag<hwy::bfloat16_t> dbf;
+  if (hn::Lanes(dbf) <= 32) {
+    RunTiledFlashAttentionSplitKVTest<BF16>(
+        gcpp::KVEncoding::kBF16MatrixAccumulation,
+        TiledTestKernel::kMatrixAccumulationBF16, "BF16MAkv_BF16q", 5e-3f);
+    RunTiledFlashAttentionSplitKVTest<int8_t>(
+        gcpp::KVEncoding::kInt8MatrixAccumulation,
+        TiledTestKernel::kMatrixAccumulationInt8, "Int8MAkv_Int8q", 5e-3f);
+  }
 }
 
 // AMX kernels process 32-query blocks: 64 queries are two full blocks, 40 are a
@@ -1612,6 +1737,7 @@ namespace gcpp {
 HWY_BEFORE_TEST(FlashAttentionTest);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestAttention);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttention);
+HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionSplitKV);
 
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionBF16);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest,

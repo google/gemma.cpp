@@ -26,6 +26,7 @@
 #include "gemma/gemma_args.h"  // InferenceArgs
 #include "util/basics.h"       // BF16
 #include "util/mat.h"
+#include "hwy/aligned_allocator.h"  // Span
 #include "hwy/base.h"
 
 namespace gcpp {
@@ -256,6 +257,30 @@ inline size_t KVCachePtr::SeqLen() const {
 inline bool KVCachePtr::IsTiled() const {
   // MPU code create a KVCachePtr without kv_cache.
   return cache != nullptr && cache->tiled_seq_len.has_value();
+}
+
+// Advances (`chunk`, `row`) by `tiles.size()` tiles through `kvs`, writing each
+// tile's base pointer to `tiles`. Each element of `kvs` is a chunk storing one
+// `KVCache::kTileSize`-token tile per row. Initialize `chunk = 0` and
+// `row = first_tile` before the first call; subsequent calls continue from the
+// next tile without re-scanning earlier chunks. Tiles past the end of `kvs`
+// clamp to its last tile; kernels mask their positions.
+template <class KV_T>
+HWY_INLINE void GatherKVTiles(hwy::Span<const MatPtrT<KV_T>> kvs, size_t& chunk,
+                              size_t& row, hwy::Span<const KV_T*> tiles) {
+  if (tiles.empty()) return;
+  HWY_DASSERT(!kvs.empty() && chunk < kvs.size());
+  for (size_t t = 0; t < tiles.size(); ++t, ++row) {
+    while (chunk + 1 < kvs.size() && row >= kvs[chunk].Rows()) {
+      row -= kvs[chunk].Rows();
+      ++chunk;
+    }
+    HWY_DASSERT(kvs[chunk].Rows() > 0);
+    // Tiles need not be vector-aligned (callers may pass unaligned KV), so do
+    // not use HWY_RCAST_ALIGNED here.
+    tiles[t] = reinterpret_cast<const KV_T*>(
+        kvs[chunk].RowBytes(HWY_MIN(row, kvs[chunk].Rows() - 1)));
+  }
 }
 
 }  // namespace gcpp
