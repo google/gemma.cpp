@@ -164,6 +164,105 @@ TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
   }
 }
 
+void AllocateTypedNonZero(MatPtr& mat, uint64_t seed, ThreadingContext& ctx,
+                          std::vector<MatOwner>& owners) {
+  if (mat.IsEmpty()) return;
+  if (mat.GetType() != Type::kF32) {
+    AllocateNonZero(mat, seed, ctx, owners);
+    return;
+  }
+  mat.SetScale(1.0f);
+  owners.emplace_back();
+  owners.back().AllocateFor(mat, ctx.allocator, MatPadding::kPacked);
+  float* base = reinterpret_cast<float*>(mat.RowBytes(0));
+  uint64_t s = seed * 0x9E3779B97F4A7C15ULL + 1;
+  for (size_t r = 0; r < mat.Rows(); ++r) {
+    float* row = base + r * mat.Stride();
+    for (size_t c = 0; c < mat.Stride(); ++c) {
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
+      const int32_t v = static_cast<int32_t>((s * 0x2545F4914F6CDD1DULL) >> 48);
+      row[c] = static_cast<float>(v - 32768) * (0.05f / 32768.0f);
+    }
+  }
+}
+
+// Verifies that PaliGemma ViT zero-pads trailing token tiles when `seq_len` is
+// not a multiple of `2 * kNF`, and handles multi-layer heterogeneous heads
+// without re-reshaping `vit_K_T` / `vit_V_T`.
+TEST(VitGemma4Test, PaliGemmaTailPaddingAndMultiLayerReshape) {
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+
+  ModelConfig config(Model::PALIGEMMA2_3B_224, Type::kBF16,
+                     PromptWrapping::PALIGEMMA);
+  config.model_dim = 128;
+  config.num_layers = 0;
+  config.layer_configs.clear();
+  config.vit_config.model_dim = 128;
+  config.vit_config.image_size = 28;
+  config.vit_config.patch_width = 14;
+  config.vit_config.seq_len = 4;  // 2x2 patches: partial tile on SIMD targets.
+  config.vit_config.layer_configs.resize(2);
+  for (size_t i = 0; i < 2; ++i) {
+    LayerConfig& vlc = config.vit_config.layer_configs[i];
+    vlc.model_dim = 128;
+    vlc.ff_hidden_dim = 256;
+    vlc.heads = (i == 0) ? 2 : 4;
+    vlc.kv_heads = vlc.heads;
+    vlc.qkv_dim = 64;
+  }
+
+  auto weights = std::make_unique<WeightsPtrs>(config);
+  std::vector<MatOwner> owners;
+  uint64_t seed = 10;
+  MatPtr* const model_mats[] = {
+      &weights->vit_img_embedding_kernel, &weights->vit_img_embedding_bias,
+      &weights->vit_img_pos_embedding,    &weights->vit_encoder_norm_scale,
+      &weights->vit_encoder_norm_bias,    &weights->vit_img_head_kernel,
+      &weights->vit_img_head_bias,
+  };
+  for (MatPtr* m : model_mats) {
+    AllocateTypedNonZero(*m, ++seed, ctx, owners);
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    LayerWeightsPtrs* vl = weights->VitLayer(i);
+    MatPtr* const layer_mats[] = {
+        &vl->vit.layer_norm_0_scale, &vl->vit.layer_norm_0_bias,
+        &vl->vit.layer_norm_1_scale, &vl->vit.layer_norm_1_bias,
+        &vl->vit.qkv_einsum_w,       &vl->vit.qkv_einsum_b,
+        &vl->vit.attn_out_w,         &vl->vit.attn_out_b,
+        &vl->vit.linear_0_w,         &vl->vit.linear_0_b,
+        &vl->vit.linear_1_w,         &vl->vit.linear_1_b,
+    };
+    for (MatPtr* m : layer_mats) {
+      AllocateTypedNonZero(*m, ++seed, ctx, owners);
+    }
+  }
+
+  ImageTokens image_tokens("image_tokens",
+                           Extents2D(config.vit_config.seq_len,
+                                     config.model_dim),
+                           ctx.allocator, MatPadding::kOdd);
+  image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+  std::vector<float> pixels(28 * 28 * 3, 0.25f);
+  Image image;
+  image.Set(28, 28, pixels.data());
+
+  TimingInfo timing_info;
+  RuntimeConfig runtime_config;
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, runtime_config,
+                                             /*seq_len=*/16, *weights, image,
+                                             image_tokens, env, timing_info);
+  ASSERT_EQ(image_tokens.Rows(), 4u);
+  for (size_t r = 0; r < image_tokens.Rows(); ++r) {
+    for (size_t c = 0; c < image_tokens.Cols(); ++c) {
+      ASSERT_TRUE(std::isfinite(image_tokens.Row(r)[c]));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace gcpp
 #endif  // HWY_ONCE

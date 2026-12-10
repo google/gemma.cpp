@@ -176,5 +176,62 @@ TEST(KVCacheTest, CopyTiledCache) {
   }
 }
 
+// Wider layers preceding narrower layers must keep the max tile stride for both
+// global and local tiled KV caches.
+TEST(KVCacheTest, HeterogeneousTiledCacheRetainsMaxTileLength) {
+  ModelConfig model_config;
+  model_config.max_seq_len = 1024;
+  model_config.num_layers = 4;
+  const uint32_t qkv_dims[4] = {256, 64, 512, 128};
+  model_config.attention_window_sizes = {256, 256, 1024, 1024};
+  for (size_t i = 0; i < 4; ++i) {
+    LayerConfig lc;
+    lc.kv_heads = 2;
+    lc.qkv_dim = qkv_dims[i];
+    model_config.layer_configs.push_back(lc);
+  }
+  InferenceArgs inference_args;
+  inference_args.seq_len = 1024;
+  RuntimeConfig runtime_config;
+  runtime_config.attention_impl = AttentionImpl::kFlashTransposedQs;
+  ThreadingContext ctx{ThreadingArgs()};
+
+  KVCache cache(model_config, inference_args, runtime_config, ctx.allocator);
+  EXPECT_EQ(cache.compact_local_kv_cache_ptr.Cols(),
+            KVCache::kTileSize * 2u * 256u);
+  EXPECT_EQ(cache.compact_kv_cache_ptr.Cols(),
+            KVCache::kTileSize * 2u * 512u);
+}
+
+// Encoder-decoder caches with heterogeneous decoder layers track per-layer flat
+// and KV-head offsets and handle empty decoder_attention_window_sizes safely.
+TEST(KVCacheTest, T5HeterogeneousDecoderOffsetsAndMissingWindows) {
+  ModelConfig t5(Model::T5GEMMA_S_S, Type::kF32, PromptWrapping::GEMMA_PT);
+  t5.max_seq_len = 64;
+  t5.num_layers = 0;
+  t5.layer_configs.clear();
+  t5.decoder_num_layers = 2;
+  t5.decoder_layer_configs.resize(2);
+  t5.decoder_layer_configs[0].kv_heads = 1;
+  t5.decoder_layer_configs[0].qkv_dim = 64;
+  t5.decoder_layer_configs[1].kv_heads = 3;
+  t5.decoder_layer_configs[1].qkv_dim = 128;
+  t5.decoder_attention_window_sizes.clear();
+
+  InferenceArgs inf;
+  inf.seq_len = 64;
+  RuntimeConfig rt;
+  rt.attention_impl = AttentionImpl::kFlash;
+  ThreadingContext ctx{ThreadingArgs()};
+
+  KVCache cache(t5, inf, rt, ctx.allocator);
+  EXPECT_EQ(cache.SeqLen(), 64u);
+  ASSERT_EQ(cache.layer_flat_offsets.size(), 2u);
+  EXPECT_EQ(cache.layer_flat_offsets[0], 0u);
+  EXPECT_EQ(cache.layer_flat_offsets[1],
+            t5.decoder_layer_configs[0].CacheLayerSize());
+  EXPECT_EQ(cache.layer_kv_head_offsets[1], 1u);
+}
+
 }  // namespace
 }  // namespace gcpp
