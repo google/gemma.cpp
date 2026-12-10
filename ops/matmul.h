@@ -763,6 +763,33 @@ struct MMPerKey {
 #endif  // GEMMA_ONEDNN_MATMUL
 };
 
+// Reusable per-cluster quantized activations for direct 4-bit MatMul.
+// Populated lazily (zero allocation when 4-bit weights are unused) and
+// strictly grow-only across calls.
+struct MMQuantA {
+  hwy::AlignedVector<int8_t> q_a;
+  hwy::AlignedVector<int32_t> bias_sum_a;
+  hwy::AlignedVector<float> scale_a;
+  size_t q_a_stride = 0;   // multiple of max(64, line_bytes)
+  size_t bias_stride = 0;  // multiple of max(16, line_bytes / 4)
+  size_t M = 0;
+
+  void EnsureCapacity(size_t rows, size_t cols, size_t num_kc,
+                      size_t line_bytes) {
+    M = rows;
+    const size_t align_i8 = HWY_MAX(size_t{64}, line_bytes);
+    const size_t align_i32 = HWY_MAX(size_t{16}, line_bytes / sizeof(int32_t));
+    q_a_stride = hwy::RoundUpTo(cols, align_i8);
+    bias_stride = hwy::RoundUpTo(hwy::DivCeil(cols, size_t{32}), align_i32);
+    const size_t need_q = rows * q_a_stride;
+    const size_t need_b = rows * bias_stride;
+    const size_t need_s = num_kc * rows;
+    if (q_a.size() < need_q) q_a.resize(need_q);
+    if (bias_sum_a.size() < need_b) bias_sum_a.resize(need_b);
+    if (scale_a.size() < need_s) scale_a.resize(need_s);
+  }
+};
+
 // Stores state shared across MatMul calls. Non-copyable. `ctx` must outlive
 // `MatMulEnv`.
 struct MatMulEnv {
@@ -784,6 +811,7 @@ struct MatMulEnv {
   struct PerCluster {
     MMKeys keys;
     std::vector<MMPerKey> per_key;
+    MMQuantA quant_a;
 #if GEMMA_ONEDNN_MATMUL
     // Reused buffer for oneDNN's user-managed scratchpad.
     // Per cluster because `MatMul` can be called concurrently,
@@ -800,10 +828,13 @@ struct MatMulEnv {
 #endif  // GEMMA_ONEDNN_MATMUL
     // Prevents false sharing.
     static constexpr size_t kUsedBytes =
-        sizeof(MMKeys) + sizeof(per_key) + kOneDnnBytes;
+        sizeof(MMKeys) + sizeof(per_key) + sizeof(quant_a) + kOneDnnBytes;
+    static constexpr size_t kPadBytes =
+        hwy::RoundUpTo(kUsedBytes, HWY_ALIGNMENT) - kUsedBytes;
     HWY_MEMBER_VAR_MAYBE_UNUSED uint8_t
-        padding[hwy::RoundUpTo(kUsedBytes, HWY_ALIGNMENT) - kUsedBytes];
+        padding[kPadBytes ? kPadBytes : HWY_ALIGNMENT];
   };
+  static_assert(sizeof(PerCluster) % HWY_ALIGNMENT == 0);
   std::vector<PerCluster> per_cluster;
 
   // Storage for arbitrary output rows, see `MatPtr::AllocateAndAttachRowPtrs`.
@@ -867,6 +898,7 @@ struct MMArgs {
       : env(env),
         line_bytes(env.ctx.cache_info.LineBytes()),
 
+        M(M),
         range_n(0, N),
         scale_A(scale_A),
         add(add),
@@ -884,6 +916,7 @@ struct MMArgs {
   const size_t line_bytes;  // from `env`, for `Stride`.
 
   // MatMul arguments:
+  const size_t M;
   const IndexRange range_n;  // entire N
   // There can be two B, so do not yet multiply together the A and B scales.
   const float scale_A;
@@ -898,6 +931,7 @@ struct MMArgs {
   const IndexRangePartition ranges_nc;
   const MMOrder order;
   const size_t inner_tasks;
+  const MMQuantA* quant_a = nullptr;  // populated by MMLoops::Dispatch
 };
 
 // Wrapper over hwy::Zone that is only enabled when autotuning finished.
