@@ -37,6 +37,7 @@ py_binary(
     name = "run_example",
     srcs = ["run_example.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":gemma",
         "@python_deps//absl_py",

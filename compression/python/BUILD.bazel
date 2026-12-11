@@ -43,6 +43,7 @@ pybind_extension(
 py_test(
     name = "compression_test",
     srcs = ["compression_test.py"],
+    type_checking = False,
     deps = [
         ":compression",
         "@com_google_absl_py//absl/testing:absltest",
