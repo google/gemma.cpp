@@ -1904,7 +1904,7 @@ void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
-                          TimingInfo& timing_info) {
+                          TimingInfo& timing_info, VitWorkspace* workspace) {
   MaybePrint(2, timing_info.verbosity, "\n[ BEGIN PHASE: image_token_gen ]\n");
   timing_info.NotifyImageTokenStart();
 
@@ -1917,19 +1917,20 @@ void GenerateImageTokensT(const ModelConfig& config,
     // Weights are for the full VLM model, not just the ViT part.
     if (config.HasGemma4Vit()) {
       PrefillVitGemma4(config, weights, runtime_config, image, image_tokens,
-                       env);
+                       env, workspace);
       const size_t pool_dim = config.vit_config.pool_dim;
       timing_tokens = image_tokens.Rows() * pool_dim * pool_dim;
     } else {
-      const ModelConfig vit_config = GetVitConfig(config);
-      const size_t num_tokens = vit_config.max_seq_len;
+      VitWorkspace local_ws;
+      VitWorkspace& ws = workspace ? *workspace : local_ws;
+      const size_t num_tokens = config.vit_config.seq_len;
+      const size_t pool_dim = config.vit_config.pool_dim;
+      ReserveVitWorkspace(runtime_config, config, num_tokens, env.ctx, ws);
       RuntimeConfig prefill_runtime_config = runtime_config;
       prefill_runtime_config.prefill_tbatch_size =
-          num_tokens / (vit_config.pool_dim * vit_config.pool_dim);
-      Activations prefill_activations(runtime_config, vit_config, num_tokens,
-                                      num_tokens, env.ctx, env.row_ptrs);
+          num_tokens / (pool_dim * pool_dim);
       PrefillVit(config, weights, prefill_runtime_config, image, image_tokens,
-                 prefill_activations, env);
+                 ws.state->activations, env);
       timing_tokens = num_tokens;
     }
 
@@ -2313,15 +2314,71 @@ void Gemma::GenerateBatch(const RuntimeConfig& runtime_config,
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }
 
+// (-- LINT.IfChange(vit_workspace) --)
+namespace {
+
+// Compares the ViT config fields that affect `Activations` layout without
+// invoking `IFields::Write()` (which touches non-atomic global state).
+bool VitConfigMatches(const ModelConfig& cached,
+                      const ModelConfig& model_config) {
+  const VitConfig& vc = model_config.vit_config;
+  if (cached.model_dim != vc.model_dim || cached.pool_dim != vc.pool_dim ||
+      cached.wrapping != model_config.wrapping ||
+      cached.layer_configs.size() != vc.layer_configs.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < cached.layer_configs.size(); ++i) {
+    const LayerConfig& a = cached.layer_configs[i];
+    const LayerConfig& b = vc.layer_configs[i];
+    if (a.model_dim != b.model_dim || a.ff_hidden_dim != b.ff_hidden_dim ||
+        a.heads != b.heads || a.kv_heads != b.kv_heads ||
+        a.qkv_dim != b.qkv_dim || a.post_qk != b.post_qk) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+void ReserveVitWorkspace(const RuntimeConfig& runtime_config,
+                         const ModelConfig& model_config, size_t num_patches,
+                         ThreadingContext& ctx, VitWorkspace& ws) {
+  HWY_ASSERT(num_patches > 0 && num_patches <= UINT32_MAX);
+  HWY_ASSERT(!model_config.vit_config.layer_configs.empty());
+  HWY_ASSERT(model_config.vit_config.pool_dim > 0 &&
+             model_config.vit_config.pool_dim <= 16);
+  const size_t max_workers = ctx.pools.MaxWorkers();
+  const size_t patch_width = model_config.vit_config.patch_width;
+  const size_t patch_area = patch_width * patch_width * 3;
+  const bool is_gemma4_vit = model_config.HasGemma4Vit();
+  if (!ws.state || ws.state->num_patches < num_patches ||
+      ws.state->max_workers < max_workers ||
+      ws.state->patch_area != patch_area ||
+      ws.state->is_gemma4_vit != is_gemma4_vit ||
+      !VitConfigMatches(ws.state->vit_config, model_config)) {
+    ws.state.reset();
+    ws.state = std::make_unique<VitWorkspace::State>(
+        runtime_config, GetVitConfig(model_config), num_patches, patch_area,
+        is_gemma4_vit, ctx);
+  }
+  ws.state->activations.SetBatchSize(num_patches);
+  ws.state->activations.attention.div_seq_len =
+      hwy::Divisor(static_cast<uint32_t>(num_patches));
+}
+// (-- LINT.ThenChange(gemma.h:vit_workspace) --)
+
 void Gemma::GenerateImageTokens(const RuntimeConfig& runtime_config,
                                 size_t seq_len, const Image& image,
                                 ImageTokens& image_tokens, MatMulEnv& env,
-                                TimingInfo& timing_info) const {
+                                TimingInfo& timing_info,
+                                VitWorkspace* workspace) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
   HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(model_.Config(), runtime_config,
                                              seq_len, weights_, image,
-                                             image_tokens, env, timing_info);
+                                             image_tokens, env, timing_info,
+                                             workspace);
 
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }

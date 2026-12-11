@@ -434,14 +434,16 @@ void PrefillVit(const ModelConfig& model_config, const WeightsPtrs& weights,
 
   if (model_config.wrapping == PromptWrapping::GEMMA_VLM) {
     HWY_ASSERT(activations.x.Rows() == 4096);
-    activations.x = AvgPool4x4(activations.x, env.ctx.allocator);
+    MatStorageT<float> pooled = AvgPool4x4(activations.x, env.ctx.allocator);
 
     // Apply soft embedding norm before input projection.
     CallUpcasted(&weights.mm_embed_norm, [&](const auto* weights_t) {
-      RMSNormInplace(weights_t->PackedScale1(), /*w_ofs=*/0,
-                     activations.x.Row(0), vit_model_dim, env.ctx,
-                     hwy::Profiler::GlobalIdx());
+      RMSNormInplace(weights_t->PackedScale1(), /*w_ofs=*/0, pooled.Row(0),
+                     vit_model_dim, env.ctx, hwy::Profiler::GlobalIdx());
     });
+    CallMatMul(pooled, weights.vit_img_head_kernel,
+               weights.vit_img_head_bias.PackedScale1(), env, image_tokens);
+    return;
   }
 
   // Apply head embedding into image_tokens of size of the LLM kModelDim.
