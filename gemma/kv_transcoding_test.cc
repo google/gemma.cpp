@@ -11,6 +11,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "gemma/configs.h"
+#include "gemma/kv_cache.h"
 #include "util/basics.h"
 #include "hwy/aligned_allocator.h"
 #include "hwy/base.h"  // For hwy::Span
@@ -39,7 +40,7 @@ int8_t Quantize(float v, float inv_scale) {
 
 TEST_P(KVEncodingTest, EncodeDecodeRoundTrip) {
   const auto& param = GetParam();
-  const size_t kTileSize = GetTileTokens(param.encoding);
+  constexpr size_t kTileSize = KVCache::kTileSize;
   constexpr size_t qkv_dim = 256;
 
   DecodedTile original(qkv_dim, kTileSize);
@@ -73,7 +74,7 @@ TEST_P(KVEncodingTest, EncodeDecodeRoundTrip) {
 
 TEST_P(KVEncodingTest, SizeChecks) {
   const auto& param = GetParam();
-  const size_t kTileSize = GetTileTokens(param.encoding);
+  constexpr size_t kTileSize = KVCache::kTileSize;
   constexpr size_t qkv_dim = 256;
 
   DecodedTile decoded(qkv_dim, kTileSize);

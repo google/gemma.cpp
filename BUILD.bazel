@@ -750,6 +750,7 @@ cc_test(
     deps = [
         ":basics",
         ":configs",
+        ":kv_cache",
         ":kv_transcoding",
         "@googletest//:gtest_main",
         "@highway//:hwy",

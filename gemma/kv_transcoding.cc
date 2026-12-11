@@ -43,17 +43,18 @@ size_t RequiredQkvDimAlignment(gcpp::KVEncoding encoding) {
   return 0;
 }
 
-// Computes `2 * tile_tokens * qkv_dim * elem_bytes + fixed_bytes` for a tile's
+constexpr size_t kTileSize = gcpp::KVCache::kTileSize;
+
+// Computes `2 * kTileSize * qkv_dim * elem_bytes + fixed_bytes` for a tile's
 // K and V payloads plus per-token metadata (`fixed_bytes`). Returns
 // `std::nullopt` if `qkv_dim == 0` or either the encoded size or `DecodedTile`
 // float buffers would overflow `size_t`.
-std::optional<size_t> CheckedTileSizeBytes(size_t qkv_dim, size_t tile_tokens,
-                                           size_t elem_bytes,
+std::optional<size_t> CheckedTileSizeBytes(size_t qkv_dim, size_t elem_bytes,
                                            size_t fixed_bytes = 0) {
-  const size_t bytes_per_dim = 2 * tile_tokens * elem_bytes;
+  const size_t bytes_per_dim = 2 * kTileSize * elem_bytes;
   // Guard both the encoded tile byte size and DecodedTile's float buffers.
   const size_t max_bytes_per_dim =
-      std::max(bytes_per_dim, tile_tokens * sizeof(float));
+      std::max(bytes_per_dim, kTileSize * sizeof(float));
   if (qkv_dim == 0 ||
       qkv_dim > (std::numeric_limits<size_t>::max() - fixed_bytes) /
                     max_bytes_per_dim) {
@@ -69,33 +70,31 @@ std::optional<size_t> GetTileSizeBytes(gcpp::KVEncoding encoding,
   if (alignment == 0 || qkv_dim == 0 || qkv_dim % alignment != 0) {
     return std::nullopt;
   }
-  constexpr size_t kTileSize = gcpp::KVCache::kTileSize;
   switch (encoding) {
     case gcpp::KVEncoding::kInt8:
     case gcpp::KVEncoding::kInt8TwoTranspositions:
     case gcpp::KVEncoding::kInt8MatrixAccumulation:
       return CheckedTileSizeBytes(
-          qkv_dim, kTileSize, sizeof(int8_t),
+          qkv_dim, sizeof(int8_t),
           kTileSize * 2 * sizeof(gcpp::KV_microscale_t));
     case gcpp::KVEncoding::kInt8VNNITwoTranspositions:
       return CheckedTileSizeBytes(
-          qkv_dim, kTileSize, sizeof(int8_t),
+          qkv_dim, sizeof(int8_t),
           kTileSize * 2 * sizeof(gcpp::KV_microscale_t) +
               kTileSize * sizeof(int32_t));
     case gcpp::KVEncoding::kBF16:
     case gcpp::KVEncoding::kBF16TwoTranspositions:
     case gcpp::KVEncoding::kBF16MatrixAccumulation:
-      return CheckedTileSizeBytes(qkv_dim, kTileSize, sizeof(gcpp::BF16));
+      return CheckedTileSizeBytes(qkv_dim, sizeof(gcpp::BF16));
     case gcpp::KVEncoding::kF32:
     case gcpp::KVEncoding::kF32TwoTranspositions:
-      return CheckedTileSizeBytes(qkv_dim, kTileSize, sizeof(float));
+      return CheckedTileSizeBytes(qkv_dim, sizeof(float));
     default:
       return std::nullopt;
   }
 }
 
 namespace {
-constexpr size_t kTileSize = gcpp::KVCache::kTileSize;
 
 inline size_t KOffset(bool transposed, size_t qkv_dim, size_t dim,
                       size_t token) {
@@ -120,14 +119,13 @@ int8_t Quantize(float v, float inv_scale) {
 template <typename DecodeKFn, typename DecodeVFn>
 inline void DecodeTileWithFn(size_t qkv_dim, DecodedTile* out,
                              const DecodeKFn& decode_k,
-                             const DecodeVFn& decode_v,
-                             size_t tile_size = kTileSize) {
-  for (size_t token = 0; token < tile_size; ++token) {
+                             const DecodeVFn& decode_v) {
+  for (size_t token = 0; token < kTileSize; ++token) {
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       out->k_elem(token, dim) = decode_k(dim, token);
     }
   }
-  for (size_t token = 0; token < tile_size; ++token) {
+  for (size_t token = 0; token < kTileSize; ++token) {
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       out->v_elem(token, dim) = decode_v(dim, token);
     }
@@ -137,14 +135,13 @@ inline void DecodeTileWithFn(size_t qkv_dim, DecodedTile* out,
 template <typename EncodeKFn, typename EncodeVFn>
 inline void EncodeTileWithFn(size_t qkv_dim, const DecodedTile& decoded,
                              const EncodeKFn& encode_k,
-                             const EncodeVFn& encode_v,
-                             size_t tile_size = kTileSize) {
-  for (size_t token = 0; token < tile_size; ++token) {
+                             const EncodeVFn& encode_v) {
+  for (size_t token = 0; token < kTileSize; ++token) {
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       encode_k(dim, token, decoded.k_elem(token, dim));
     }
   }
-  for (size_t token = 0; token < tile_size; ++token) {
+  for (size_t token = 0; token < kTileSize; ++token) {
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       encode_v(dim, token, decoded.v_elem(token, dim));
     }
@@ -551,10 +548,6 @@ void DecodeTileInt8(bool transposed, size_t qkv_dim,
 
 }  // namespace
 
-size_t GetTileTokens([[maybe_unused]] gcpp::KVEncoding encoding) {
-  return kTileSize;
-}
-
 bool IsTransposed(KVEncoding encoding) {
   switch (encoding) {
     case KVEncoding::kF32TwoTranspositions:
@@ -580,7 +573,7 @@ bool DecodeTile(KVEncoding encoding, hwy::Span<const char> encoded_tile_data,
   if (!required_size_or.has_value()) return false;
   size_t required_size = *required_size_or;
   if (encoded_tile_data.size() < required_size || out == nullptr ||
-      out->qkv_dim != qkv_dim || out->tile_size != GetTileTokens(encoding)) {
+      out->qkv_dim != qkv_dim || out->tile_size != kTileSize) {
     return false;
   }
   bool transposed = IsTransposed(encoding);
@@ -623,8 +616,7 @@ bool EncodeTile(gcpp::KVEncoding encoding, const DecodedTile& decoded,
   if (!required_size_or.has_value()) return false;
   size_t required_size = *required_size_or;
   if (out_encoded_tile_data.size() < required_size ||
-      decoded.qkv_dim != qkv_dim ||
-      decoded.tile_size != GetTileTokens(encoding)) {
+      decoded.qkv_dim != qkv_dim || decoded.tile_size != kTileSize) {
     return false;
   }
   bool transposed = IsTransposed(encoding);
@@ -665,8 +657,6 @@ bool TranscodeTile(gcpp::KVEncoding src_encoding,
                    hwy::Span<const char> src_data,
                    gcpp::KVEncoding dst_encoding, hwy::Span<char> dst_data,
                    size_t qkv_dim) {
-  const size_t tile_tokens = GetTileTokens(src_encoding);
-  if (tile_tokens != GetTileTokens(dst_encoding)) return false;
   const std::optional<size_t> src_size =
       GetTileSizeBytes(src_encoding, qkv_dim);
   const std::optional<size_t> dst_size =
@@ -676,7 +666,7 @@ bool TranscodeTile(gcpp::KVEncoding src_encoding,
     return false;
   }
 
-  DecodedTile decoded(qkv_dim, tile_tokens);
+  DecodedTile decoded(qkv_dim, kTileSize);
   if (!DecodeTile(src_encoding, src_data, qkv_dim, &decoded)) return false;
 
   return EncodeTile(dst_encoding, decoded, qkv_dim, dst_data);
