@@ -22,6 +22,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 // IWYU pragma: begin_exports
@@ -188,6 +189,39 @@ struct EmbeddingsWorkspace {
   std::unique_ptr<Activations> activations;
 };
 
+// Buffers for `Gemma::GenerateImageTokens` (Gemma 4 ViT), reused by subsequent
+// calls that fit within their capacity for the same model config. Use one per
+// concurrent caller.
+struct VitWorkspace {
+  VitWorkspace() = default;
+  VitWorkspace(VitWorkspace&&) noexcept = default;
+  VitWorkspace& operator=(VitWorkspace&& other) noexcept {
+    if (this != &other) {
+      activations.reset();
+      num_patches = other.num_patches;
+      max_workers = other.max_workers;
+      attention_impl = other.attention_impl;
+      vit_config = std::move(other.vit_config);
+      row_ptrs = std::move(other.row_ptrs);
+      activations = std::move(other.activations);
+      other.num_patches = 0;
+      other.max_workers = 0;
+      other.attention_impl = AttentionImpl::kSentinel;
+    }
+    return *this;
+  }
+  ~VitWorkspace() = default;
+
+  size_t num_patches = 0;
+  size_t max_workers = 0;
+  AttentionImpl attention_impl = AttentionImpl::kSentinel;
+  // Declared before `activations` (which references `*vit_config` and
+  // `row_ptrs`) for destruction order; heap-allocated for move stability.
+  std::unique_ptr<ModelConfig> vit_config;
+  std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> row_ptrs;
+  std::unique_ptr<Activations> activations;
+};
+
 // After construction, all methods are const and thread-compatible if using
 // separate `ThreadingContext` and `MatMulEnv` for each concurrent `Generate`.
 class Gemma {
@@ -234,10 +268,11 @@ class Gemma {
 
   // Generates image tokens via the ViT encoder. For Gemma 4 ViT, `image_tokens`
   // must hold at least `EffectiveMaxImageTokens` rows and is resized to the
-  // actual pooled count.
+  // actual pooled count; `workspace` optionally reuses ViT buffers.
   void GenerateImageTokens(const RuntimeConfig& runtime_config, size_t seq_len,
                            const Image& image, ImageTokens& image_tokens,
-                           MatMulEnv& env, TimingInfo& timing_info) const;
+                           MatMulEnv& env, TimingInfo& timing_info,
+                           VitWorkspace* workspace = nullptr) const;
 
   // Computes a normalized embedding for embedding models (e.g.
   // EMBEDDING_GEMMA2_LM, EMBEDDING_GEMMA2). Supports multimodal embeddings

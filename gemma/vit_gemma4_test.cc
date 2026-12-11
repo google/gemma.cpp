@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -38,7 +39,7 @@ void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
-                          TimingInfo& timing_info);
+                          TimingInfo& timing_info, VitWorkspace* workspace);
 
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -130,8 +131,8 @@ Image MakeTestImage(int width, int height, size_t seed = 0) {
 
 // Encodes `img` with a fresh MatMulEnv so MMAutoTune tile choices stay identical.
 std::vector<float> EncodeFresh(ThreadingContext& ctx, const TestVitModel& model,
-                               const Image& img, size_t budget,
-                               size_t capacity) {
+                               const Image& img, size_t budget, size_t capacity,
+                               VitWorkspace* ws = nullptr) {
   MatMulEnv env(ctx);
   ImageTokens out("out", Extents2D(capacity, model.config.model_dim),
                   ctx.allocator, MatPadding::kOdd);
@@ -140,7 +141,8 @@ std::vector<float> EncodeFresh(ThreadingContext& ctx, const TestVitModel& model,
   RuntimeConfig rc;
   rc.max_image_tokens = budget;
   HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(model.config, rc, /*seq_len=*/64,
-                                             *model.weights, img, out, env, ti);
+                                             *model.weights, img, out, env, ti,
+                                             ws);
   std::vector<float> flat(out.Rows() * out.Cols());
   for (size_t r = 0; r < out.Rows(); ++r) {
     std::copy_n(out.Row(r), out.Cols(), flat.data() + r * out.Cols());
@@ -205,7 +207,8 @@ TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
     RuntimeConfig runtime_config;
     HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, runtime_config,
                                                /*seq_len=*/64, *weights, image,
-                                               image_tokens, env, timing_info);
+                                               image_tokens, env, timing_info,
+                                               /*workspace=*/nullptr);
 
     ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
         << tc.width << "x" << tc.height;
@@ -256,8 +259,9 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
     TimingInfo ti;
     RuntimeConfig rc;
     rc.max_image_tokens = tc.budget;
-    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
-        config, rc, /*seq_len=*/64, weights, img, image_tokens, env, ti);
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, rc, /*seq_len=*/64,
+                                               weights, img, image_tokens, env,
+                                               ti, /*workspace=*/nullptr);
     ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
         << tc.width << "x" << tc.height << " budget=" << tc.budget;
     EXPECT_EQ(ti.image_tokens, tc.expected_rows * pool_area);
@@ -278,7 +282,7 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
   over_cap.max_image_tokens = 140;
   EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
                    config, over_cap, /*seq_len=*/64, weights, sq_image,
-                   small_tokens, env, ti),
+                   small_tokens, env, ti, /*workspace=*/nullptr),
                "rows 140");
 
   for (size_t bad_budget : {1u, 100u, 560u}) {
@@ -286,7 +290,7 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
     bad_rc.max_image_tokens = bad_budget;
     EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
                      config, bad_rc, /*seq_len=*/64, weights, sq_image,
-                     image_tokens, env, ti),
+                     image_tokens, env, ti, /*workspace=*/nullptr),
                  "Unsupported max_image_tokens");
   }
 }
@@ -379,9 +383,11 @@ TEST(VitGemma4Test, PaliGemmaTailPaddingAndMultiLayerReshape) {
 
   TimingInfo timing_info;
   RuntimeConfig runtime_config;
-  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, runtime_config,
-                                             /*seq_len=*/16, *weights, image,
-                                             image_tokens, env, timing_info);
+  VitWorkspace unused_ws;
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+      config, runtime_config, /*seq_len=*/16, *weights, image, image_tokens,
+      env, timing_info, &unused_ws);
+  EXPECT_EQ(unused_ws.activations, nullptr);
   ASSERT_EQ(image_tokens.Rows(), 4u);
   for (size_t r = 0; r < image_tokens.Rows(); ++r) {
     for (size_t c = 0; c < image_tokens.Cols(); ++c) {
@@ -390,6 +396,76 @@ TEST(VitGemma4Test, PaliGemmaTailPaddingAndMultiLayerReshape) {
   }
 }
 
+TEST(VitGemma4Test, ReusableWorkspace) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  const Image img1 = MakeTestImage(128, 128, /*seed=*/0);
+  const Image img2 = MakeTestImage(128, 128, /*seed=*/1);
+
+  VitWorkspace ws;
+  // 1. Same patch count reuses allocations and matches fresh calls.
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 0, 70, &ws),
+            EncodeFresh(ctx, model, img1, 0, 70));
+  const Activations* first_ptr = ws.activations.get();
+  ASSERT_NE(first_ptr, nullptr);
+  EXPECT_EQ(ws.num_patches, 36u);
+
+  const std::vector<float> ref_img2 = EncodeFresh(ctx, model, img2, 0, 70);
+  EXPECT_EQ(EncodeFresh(ctx, model, img2, 0, 70, &ws), ref_img2);
+  EXPECT_EQ(ws.activations.get(), first_ptr);
+
+  // 2. Smaller patch counts and swapped aspect ratios reuse capacity without
+  // reallocating; growing patch count reallocates and keeps high-water mark.
+  const Image img_tall = MakeTestImage(100, 200);
+  const Image img_wide = MakeTestImage(200, 100);
+  EXPECT_EQ(EncodeFresh(ctx, model, img_tall, 0, 70, &ws),
+            EncodeFresh(ctx, model, img_tall, 0, 70));
+  EXPECT_EQ(ws.activations.get(), first_ptr);
+  EXPECT_EQ(EncodeFresh(ctx, model, img_wide, 0, 70, &ws),
+            EncodeFresh(ctx, model, img_wide, 0, 70));
+  EXPECT_EQ(ws.activations.get(), first_ptr);
+
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 70, 70, &ws),
+            EncodeFresh(ctx, model, img1, 70, 70));
+  EXPECT_EQ(ws.num_patches, 64u * 9u);
+  const Activations* grown_ptr = ws.activations.get();
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 0, 70, &ws),
+            EncodeFresh(ctx, model, img1, 0, 70));
+  EXPECT_EQ(ws.activations.get(), grown_ptr);
+  EXPECT_EQ(ws.num_patches, 64u * 9u);
+
+  // 3. Reusing workspace with a single MatMulEnv across calls.
+  MatMulEnv shared_env(ctx);
+  ImageTokens shared_out("shared_out", Extents2D(70, model.config.model_dim),
+                         ctx.allocator, MatPadding::kOdd);
+  shared_out.AllocateAndAttachRowPtrs(shared_env.row_ptrs);
+  TimingInfo shared_ti;
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+      model.config, RuntimeConfig(), /*seq_len=*/64, *model.weights, img_tall,
+      shared_out, shared_env, shared_ti, &ws);
+  EXPECT_EQ(shared_out.Rows(), 2u);
+  ExpectFiniteNonZero(shared_out);
+
+  // 4. Move construction and non-empty move assignment preserve validity.
+  VitWorkspace moved_ws;
+  (void)EncodeFresh(ctx, model, img_tall, 0, 70, &moved_ws);
+  {
+    VitWorkspace tmp = std::move(ws);
+    moved_ws = std::move(tmp);
+  }
+  const Activations* moved_ptr = moved_ws.activations.get();
+  EXPECT_EQ(EncodeFresh(ctx, model, img2, 0, 70, &moved_ws), ref_img2);
+  EXPECT_EQ(moved_ws.activations.get(), moved_ptr);
+
+  // 5. Reusing across a different model config reallocates cleanly and matches.
+  TestVitModel alt_model(ctx, /*num_layers=*/1, /*seed=*/300, /*model_dim=*/64);
+  EXPECT_EQ(EncodeFresh(ctx, alt_model, img1, 0, 70, &moved_ws),
+            EncodeFresh(ctx, alt_model, img1, 0, 70));
+  ASSERT_NE(moved_ws.vit_config, nullptr);
+  ASSERT_NE(moved_ws.activations, nullptr);
+  EXPECT_EQ(moved_ws.vit_config->model_dim, 64u);
+  EXPECT_EQ(moved_ws.activations->x.Cols(), 64u);
+}
 }  // namespace
 }  // namespace gcpp
 #endif  // HWY_ONCE
