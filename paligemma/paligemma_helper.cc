@@ -51,13 +51,13 @@ std::string PaliGemmaHelper::GemmaReply(const std::string& prompt_text) const {
                                   // PrefixLM sees/attends to all tokens.
                                   .prefill_tbatch_size = tokens.size(),
                                   .verbosity = 0,
-                                  .stream_token = stream_token,
-                                  .image_tokens = image_tokens_.get()};
+                                  .stream_token = stream_token};
 
   const size_t prefix_end = tokens.size();
   TimingInfo timing_info = {.verbosity = 0};
-  model.Generate(runtime_config, tokens, /*pos=*/0, prefix_end,
-                 env_->MutableKVCache(), env_->MutableEnv(), timing_info);
+  model.Generate(runtime_config, PromptInput(tokens, image_tokens_.get()),
+                 /*pos=*/0, prefix_end, env_->MutableKVCache(),
+                 env_->MutableEnv(), timing_info);
   return response;
 }
 

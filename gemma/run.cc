@@ -215,13 +215,15 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
       if (IsEmbeddingGemma2(config.model)) {
         if (have_image) {
           prompt = gemma.ChatTemplate().WrapVLM(prompt, image_tokens.Rows());
-          runtime_config.image_tokens = &image_tokens;
         }
         prompt.insert(prompt.begin(), BOS_ID);
         prompt.push_back(config.eos_id);
       }
       hwy::AlignedVector<float> embedding;
-      gemma.ComputeEmbedding(runtime_config, prompt, embedding, env);
+      gemma.ComputeEmbedding(
+          runtime_config,
+          PromptInput(prompt, have_image ? &image_tokens : nullptr), embedding,
+          env);
       std::cout << "[ Embedding: size " << embedding.size() << " ]\n";
       for (size_t i = 0; i < embedding.size(); ++i) {
         std::cout << embedding[i] << (i + 1 < embedding.size() ? " " : "\n");
@@ -235,7 +237,6 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
       prompt = WrapAndTokenize(gemma.Tokenizer(), gemma.ChatTemplate(),
                                config.wrapping, abs_pos, prompt_string,
                                image_tokens.Rows());
-      runtime_config.image_tokens = &image_tokens;
       // PrefixLM sees/attends to all tokens.
       runtime_config.prefill_tbatch_size = prompt.size();
 
@@ -269,8 +270,9 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
     // -1 because our prefill does not generate KVs for the last token. Do not
     // just pass abs_pos - 1 because our callback checks pos == abs_pos.
     if (abs_pos > 0) --abs_pos;
-    gemma.Generate(runtime_config, prompt, abs_pos, prefix_end, kv_cache, env,
-                   timing_info);
+    gemma.Generate(runtime_config,
+                   PromptInput(prompt, have_image ? &image_tokens : nullptr),
+                   abs_pos, prefix_end, kv_cache, env, timing_info);
     std::cout << "\n\n";
 
     // In non-interactive mode, we only process one prompt/turn.

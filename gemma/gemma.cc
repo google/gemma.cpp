@@ -1264,7 +1264,7 @@ static HWY_NOINLINE void PrefillTBatch(const ModelConfig& config,
         activations.token_ids[ti] = token;
         image_token_position = EmbedMMToken(
             token, ti, pos, pos_in_prompt, config, weights, activations.x,
-            env.ctx, runtime_config.image_tokens, image_token_position);
+            env.ctx, qbatch_1.GetImageTokens(0), image_token_position);
         // NOTE: we unconditionally call StreamToken, even if EOS.
         if (pos_in_prompt < prompt_size - 1) {
           runtime_config.StreamToken(qbatch_1.QueryIdx(0), pos, token, 0.0f);
@@ -1596,6 +1596,7 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
   size_t max_end_pos = 0;
   bool all_prefix_end_are_zero = true;
   bool all_initial_pos_are_zero = true;
+  bool all_text_only = true;
   size_t total_prefill_tokens = 0;  // only for throughput stats.
   const size_t seq_len = qbatch.KV(0).SeqLen();
   for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
@@ -1624,6 +1625,7 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
 
     all_prefix_end_are_zero &= qbatch.PrefixEnd(qi) == 0;
     all_initial_pos_are_zero &= start_pos == 0;
+    all_text_only &= qbatch.GetImageTokens(qi) == nullptr;
   }
   HWY_ASSERT(activations.attention.div_seq_len.GetDivisor() == seq_len);
 
@@ -1637,9 +1639,11 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
   }
   // Batch over the larger of prompt length, or queries. `PrefillQBatch` always
   // stops before the last prompt token and assumes start pos 0, so
-  // `prefill_last_token` or non-zero start pos requires the token-batched path.
+  // `prefill_last_token`, non-zero start pos, or image tokens require the
+  // token-batched path.
   if ((qbatch.Size() > max_prompt_size) && all_prefix_end_are_zero &&
-      all_initial_pos_are_zero && !runtime_config.prefill_last_token) {
+      all_initial_pos_are_zero && all_text_only &&
+      !runtime_config.prefill_last_token) {
     activations.SetBatchSize(qbatch.Size());  // required before PrefillQBatch
     PrefillQBatch(max_prompt_size, config, runtime_config, weights, activations,
                   qbatch, env, non_eos);
@@ -1821,7 +1825,7 @@ static void GenerateTWithContinuousBatching(
   timing_info.NotifyGenerateDone();
 }
 
-void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
+void GenerateSingleT(const PromptInput& prompt, size_t pos, size_t prefix_end,
                      const ModelConfig& config,
                      const RuntimeConfig& runtime_config,
                      const AesCtrEngine& engine, uint64_t rng_stream_base,
@@ -1995,8 +1999,8 @@ static void PoolAndProjectEmbedding(const RuntimeConfig& runtime_config,
   normalize_prefix(activations.h1.Row(0), weights.default_proj.Rows());
 }
 
-// Returns `runtime_config_in` adapted for embedding prompts of at most
-// `max_tokens` tokens, each in a single pass through the layers.
+// Returns a copy of `runtime_config_in` adapted for embedding prompts of at
+// most `max_tokens` tokens, each in a single pass through the layers.
 static RuntimeConfig EmbeddingRuntimeConfig(
     const RuntimeConfig& runtime_config_in, size_t max_tokens) {
   RuntimeConfig runtime_config = runtime_config_in;
@@ -2024,12 +2028,12 @@ static void SumRows(const MatStorageT<float>& x, size_t row, size_t stride,
 }
 
 void ComputeEmbeddingT(const RuntimeConfig& runtime_config_in,
-                       const PromptTokens& prompt, const ModelConfig& config,
+                       const PromptInput& input, const ModelConfig& config,
                        const InferenceArgs& inference,
                        const WeightsPtrs& weights,
                        hwy::AlignedVector<float>& embedding, MatMulEnv& env) {
   HWY_ASSERT(config.IsEmbedding());
-  const size_t num_tokens = prompt.size();
+  const size_t num_tokens = input.tokens.size();
   HWY_ASSERT(num_tokens > 0);
 
   const RuntimeConfig runtime_config =
@@ -2044,7 +2048,7 @@ void ComputeEmbeddingT(const RuntimeConfig& runtime_config_in,
   // A non-zero `prefix_end` makes attention over the prompt bidirectional.
   const size_t prefix_end = num_tokens;
 
-  AllQueries all_queries(prompt, /*pos=*/0, prefix_end,
+  AllQueries all_queries(input, /*pos=*/0, prefix_end,
                          hwy::Span<KVCache>(&kv_cache, 1));
   QBatch qbatch(/*start=*/0, /*max_size=*/1, all_queries);
   hwy::BitSet4096<> non_eos;
@@ -2078,17 +2082,17 @@ struct EmbeddingGroup {
 // groups of at most `kMaxBatchSize` rows. Groups are balanced, e.g. 32 + 32
 // rather than 56 + 8 prompts of equal length.
 static std::vector<EmbeddingGroup> GroupByLength(
-    hwy::Span<const PromptTokens> prompts, std::vector<size_t>& order) {
-  order.resize(prompts.size());
+    hwy::Span<const PromptInput> inputs, std::vector<size_t>& order) {
+  order.resize(inputs.size());
   std::iota(order.begin(), order.end(), size_t{0});
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return prompts[a].size() > prompts[b].size();
+    return inputs[a].tokens.size() > inputs[b].tokens.size();
   });
   std::vector<EmbeddingGroup> groups;
-  for (size_t i = 0; i < prompts.size();) {
-    const size_t num_tokens = prompts[order[i]].size();
+  for (size_t i = 0; i < inputs.size();) {
+    const size_t num_tokens = inputs[order[i]].tokens.size();
     const size_t max_size = kMaxBatchSize / num_tokens;
-    const size_t remaining = prompts.size() - i;
+    const size_t remaining = inputs.size() - i;
     const size_t size =
         remaining <= max_size
             ? remaining
@@ -2137,27 +2141,34 @@ static void ReserveEmbeddingsWorkspace(
   ws.attention_impl = runtime_config.attention_impl;
 }
 
-// Embeds `num_tokens` tokens of each of `prompts` into `activations.x`, with
-// token `ti` of prompt `qi` in row `ti * prompts.size() + qi`, which is the
+// Embeds `num_tokens` tokens of each of `inputs` into `activations.x`, with
+// token `ti` of input `qi` in row `ti * inputs.size() + qi`, which is the
 // `QBatch` layout of `TransformerLayer`. Shorter prompts are padded at the end.
-static void EmbedGroup(hwy::Span<const PromptTokens> prompts, size_t num_tokens,
-                       const ModelConfig& config, const WeightsPtrs& weights,
-                       Activations& activations, ThreadingContext& ctx) {
-  const size_t num_rows = num_tokens * prompts.size();
+static void EmbedGroup(hwy::Span<const PromptInput> inputs,
+                       size_t num_tokens, const ModelConfig& config,
+                       const WeightsPtrs& weights, Activations& activations,
+                       ThreadingContext& ctx) {
+  const size_t num_rows = num_tokens * inputs.size();
   activations.SetBatchSize(num_rows);
   activations.token_ids.resize(num_rows);
   activations.is_padding.assign(num_rows, 0);
+  std::vector<size_t> image_token_positions(inputs.size(), 0);
   for (size_t ti = 0; ti < num_tokens; ++ti) {
-    for (size_t qi = 0; qi < prompts.size(); ++qi) {
-      const size_t row = ti * prompts.size() + qi;
-      const bool is_padding = ti >= prompts[qi].size();
+    for (size_t qi = 0; qi < inputs.size(); ++qi) {
+      const size_t row = ti * inputs.size() + qi;
+      const bool is_padding = ti >= inputs[qi].tokens.size();
       activations.is_padding[row] = is_padding;
-      // Padding: any valid token works because its rows are not pooled.
-      const int token = prompts[qi][is_padding ? 0 : ti];
+      // Padding: token 0 is always a valid vocab id (even if
+      // inputs[qi].tokens[0] is a negative multimodal placeholder) and its
+      // rows are not pooled.
+      const int token = is_padding ? 0 : inputs[qi].tokens[ti];
       activations.token_ids[row] = token;
-      EmbedMMToken(token, row, /*pos=*/ti, /*pos_in_prompt=*/ti, config,
-                   weights, activations.x, ctx, /*image_tokens=*/nullptr,
-                   /*image_token_position=*/0);
+      const ImageTokens* img = is_padding ? nullptr : inputs[qi].image_tokens;
+      size_t pos_in_img = img ? image_token_positions[qi] : 0;
+      pos_in_img = EmbedMMToken(token, row, /*pos=*/ti, /*pos_in_prompt=*/ti,
+                                config, weights, activations.x, ctx, img,
+                                pos_in_img);
+      if (img) image_token_positions[qi] = pos_in_img;
     }
   }
 }
@@ -2167,22 +2178,21 @@ static void EmbedGroup(hwy::Span<const PromptTokens> prompts, size_t num_tokens,
 // not change their embeddings: `prefix_end` limits bidirectional attention to
 // the real tokens, and only real tokens are pooled.
 void ComputeEmbeddingsT(const RuntimeConfig& runtime_config_in,
-                        hwy::Span<const PromptTokens> prompts,
+                        hwy::Span<const PromptInput> inputs,
                         const ModelConfig& config,
                         const InferenceArgs& inference,
                         const WeightsPtrs& weights,
                         std::vector<hwy::AlignedVector<float>>& embeddings,
                         MatMulEnv& env, EmbeddingsWorkspace* workspace) {
   HWY_ASSERT(config.IsEmbedding());
-  HWY_ASSERT(runtime_config_in.image_tokens == nullptr);
-  HWY_ASSERT(prompts.size() != 0);
+  HWY_ASSERT(!inputs.empty());
   // As for `ComputeEmbeddingT`, each prompt passes through the layers at once.
-  for (const PromptTokens& prompt : prompts) {
-    HWY_ASSERT(prompt.size() != 0 && prompt.size() <= kMaxBatchSize);
+  for (const PromptInput& input : inputs) {
+    HWY_ASSERT(!input.tokens.empty() && input.tokens.size() <= kMaxBatchSize);
   }
 
   std::vector<size_t> order;
-  const std::vector<EmbeddingGroup> groups = GroupByLength(prompts, order);
+  const std::vector<EmbeddingGroup> groups = GroupByLength(inputs, order);
   const RuntimeConfig runtime_config =
       EmbeddingRuntimeConfig(runtime_config_in, groups[0].num_tokens);
   EmbeddingsWorkspace local_workspace;
@@ -2192,14 +2202,25 @@ void ComputeEmbeddingsT(const RuntimeConfig& runtime_config_in,
   Activations& activations = *ws.activations;
 
   GCPP_ZONE(env.ctx, hwy::Profiler::GlobalIdx(), Zones::kGenEmbedding);
-  embeddings.resize(prompts.size());
+  embeddings.resize(inputs.size());
+  size_t max_group_size = 0;
+  for (const EmbeddingGroup& group : groups) {
+    max_group_size = HWY_MAX(max_group_size, group.size);
+  }
+  std::vector<PromptInput> group_inputs;
   std::vector<PromptTokens> group_prompts;
   std::vector<size_t> prefix_end;
+  group_inputs.reserve(max_group_size);
+  group_prompts.reserve(max_group_size);
+  prefix_end.reserve(max_group_size);
   for (const EmbeddingGroup& group : groups) {
+    group_inputs.clear();
     group_prompts.clear();
     prefix_end.clear();
     for (size_t qi = 0; qi < group.size; ++qi) {
-      group_prompts.push_back(prompts[order[group.begin + qi]]);
+      const PromptInput& input = inputs[order[group.begin + qi]];
+      group_inputs.push_back(input);
+      group_prompts.push_back(input.tokens);
       prefix_end.push_back(group_prompts.back().size());
     }
     const hwy::Span<const PromptTokens> span(group_prompts.data(), group.size);
@@ -2208,7 +2229,8 @@ void ComputeEmbeddingsT(const RuntimeConfig& runtime_config_in,
         hwy::Span<const size_t>(prefix_end.data(), group.size));
     QBatch qbatch(/*start=*/0, /*max_size=*/group.size, all_queries);
 
-    EmbedGroup(span, group.num_tokens, config, weights, activations, env.ctx);
+    EmbedGroup(hwy::Span<const PromptInput>(group_inputs.data(), group.size),
+               group.num_tokens, config, weights, activations, env.ctx);
     if (config.ple_dim > 0) {
       ComputePLEEmbeddings(activations.x.Rows(), activations.token_ids, config,
                            weights, activations, env);
@@ -2281,7 +2303,7 @@ void Gemma::Save(const Path& weights_path, ThreadingContext& ctx) const {
 }
 
 void Gemma::Generate(const RuntimeConfig& runtime_config,
-                     const PromptTokens& prompt, size_t pos, size_t prefix_end,
+                     const PromptInput& prompt, size_t pos, size_t prefix_end,
                      KVCache& kv_cache, MatMulEnv& env,
                      TimingInfo& timing_info) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
@@ -2386,21 +2408,21 @@ void Gemma::GenerateImageTokens(const RuntimeConfig& runtime_config,
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }
 
-void Gemma::ComputeEmbedding(const PromptTokens& prompt,
+void Gemma::ComputeEmbedding(const PromptInput& input,
                              hwy::AlignedVector<float>& embedding,
                              MatMulEnv& env) const {
   RuntimeConfig runtime_config;
   inference_.CopyTo(runtime_config);
-  ComputeEmbedding(runtime_config, prompt, embedding, env);
+  ComputeEmbedding(runtime_config, input, embedding, env);
 }
 
 void Gemma::ComputeEmbedding(const RuntimeConfig& runtime_config,
-                             const PromptTokens& prompt,
+                             const PromptInput& input,
                              hwy::AlignedVector<float>& embedding,
                              MatMulEnv& env) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
-  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, prompt,
+  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, input,
                                           model_.Config(), inference_,
                                           weights_, embedding, env);
 
@@ -2408,13 +2430,13 @@ void Gemma::ComputeEmbedding(const RuntimeConfig& runtime_config,
 }
 
 void Gemma::ComputeEmbeddings(
-    const RuntimeConfig& runtime_config, hwy::Span<const PromptTokens> prompts,
+    const RuntimeConfig& runtime_config, hwy::Span<const PromptInput> inputs,
     std::vector<hwy::AlignedVector<float>>& embeddings, MatMulEnv& env,
     EmbeddingsWorkspace* workspace) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
   HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-      runtime_config, prompts, model_.Config(), inference_, weights_,
+      runtime_config, inputs, model_.Config(), inference_, weights_,
       embeddings, env, workspace);
 
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
