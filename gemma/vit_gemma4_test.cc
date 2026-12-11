@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -71,45 +72,100 @@ void AllocateNonZero(MatPtr& mat, uint64_t seed, ThreadingContext& ctx,
   }
 }
 
+struct TestVitModel {
+  ModelConfig config;
+  std::unique_ptr<WeightsPtrs> weights;
+  std::vector<MatOwner> owners;
+
+  TestVitModel(ThreadingContext& ctx, size_t num_layers, uint64_t seed,
+               size_t model_dim = 128)
+      : config(Model::GEMMA4_2B, Type::kBF16, PromptWrapping::GEMMA_IT) {
+    config.model_dim = model_dim;
+    config.num_layers = 0;
+    config.layer_configs.clear();
+    config.vit_config.model_dim = model_dim;
+    config.vit_config.seq_len = 36;  // Up to 4 soft tokens after 3x3 pooling.
+    config.vit_config.layer_configs.resize(num_layers);
+    for (LayerConfig& vlc : config.vit_config.layer_configs) {
+      vlc.model_dim = model_dim;
+      vlc.ff_hidden_dim = model_dim * 2;
+      vlc.heads = 2;
+      vlc.kv_heads = 2;
+      vlc.qkv_dim = model_dim / 2;
+    }
+
+    weights = std::make_unique<WeightsPtrs>(config);
+    AllocateNonZero(weights->vit_img_embedding_kernel, ++seed, ctx, owners);
+    AllocateNonZero(weights->vit_img_pos_embedding, ++seed, ctx, owners);
+    AllocateNonZero(weights->vit_img_head_kernel, ++seed, ctx, owners);
+    for (size_t l = 0; l < num_layers; ++l) {
+      LayerWeightsPtrs* vlayer = weights->VitLayer(l);
+      AllocateNonZero(vlayer->qkv_einsum_w1, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->qkv_einsum_w2, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->attn_vec_einsum_w, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->gating_einsum_w1, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->gating_einsum_w2, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->linear_w, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->pre_attention_norm_scale, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->post_attention_norm_scale, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->pre_ffw_norm_scale, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->post_ffw_norm_scale, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->query_norm_scale, ++seed, ctx, owners);
+      AllocateNonZero(vlayer->key_norm_scale, ++seed, ctx, owners);
+    }
+  }
+};
+
+Image MakeTestImage(int width, int height, size_t seed = 0) {
+  std::vector<float> pixels(static_cast<size_t>(width) * height * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = static_cast<float>((i * (seed * 6 + 1) + seed * 13) % 251);
+  }
+  Image image;
+  image.Set(width, height, pixels.data());
+  return image;
+}
+
+// Encodes `img` with a fresh MatMulEnv so MMAutoTune tile choices stay identical.
+std::vector<float> EncodeFresh(ThreadingContext& ctx, const TestVitModel& model,
+                               const Image& img, size_t budget,
+                               size_t capacity) {
+  MatMulEnv env(ctx);
+  ImageTokens out("out", Extents2D(capacity, model.config.model_dim),
+                  ctx.allocator, MatPadding::kOdd);
+  out.AllocateAndAttachRowPtrs(env.row_ptrs);
+  TimingInfo ti;
+  RuntimeConfig rc;
+  rc.max_image_tokens = budget;
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(model.config, rc, /*seq_len=*/64,
+                                             *model.weights, img, out, env, ti);
+  std::vector<float> flat(out.Rows() * out.Cols());
+  for (size_t r = 0; r < out.Rows(); ++r) {
+    std::copy_n(out.Row(r), out.Cols(), flat.data() + r * out.Cols());
+  }
+  return flat;
+}
+
+void ExpectFiniteNonZero(const ImageTokens& tokens) {
+  for (size_t r = 0; r < tokens.Rows(); ++r) {
+    float norm_sq = 0.0f;
+    const float* row = tokens.Row(r);
+    for (size_t c = 0; c < tokens.Cols(); ++c) {
+      ASSERT_TRUE(std::isfinite(row[c]));
+      norm_sq += row[c] * row[c];
+    }
+    EXPECT_GT(norm_sq, 0.0f) << "row " << r;
+  }
+}
+
 // Verifies that Gemma 4 ViT trims `image_tokens` rows to the actual number of
 // pooled soft tokens rather than leaving trailing zero-padded rows.
 TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
   ThreadingContext ctx{ThreadingArgs()};
   MatMulEnv env(ctx);
-
-  ModelConfig config(Model::GEMMA4_2B, Type::kBF16, PromptWrapping::GEMMA_IT);
-  config.model_dim = 128;
-  config.num_layers = 0;
-  config.layer_configs.clear();
-  config.vit_config.model_dim = 128;
-  config.vit_config.seq_len = 36;  // Up to 4 soft tokens after 3x3 pooling.
-  config.vit_config.layer_configs.resize(1);
-  LayerConfig& vlc = config.vit_config.layer_configs[0];
-  vlc.model_dim = 128;
-  vlc.ff_hidden_dim = 256;
-  vlc.heads = 2;
-  vlc.kv_heads = 2;
-  vlc.qkv_dim = 64;
-
-  auto weights = std::make_unique<WeightsPtrs>(config);
-  std::vector<MatOwner> owners;
-  uint64_t seed = 1;
-  AllocateNonZero(weights->vit_img_embedding_kernel, ++seed, ctx, owners);
-  AllocateNonZero(weights->vit_img_pos_embedding, ++seed, ctx, owners);
-  AllocateNonZero(weights->vit_img_head_kernel, ++seed, ctx, owners);
-  LayerWeightsPtrs* vlayer = weights->VitLayer(0);
-  AllocateNonZero(vlayer->qkv_einsum_w1, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->qkv_einsum_w2, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->attn_vec_einsum_w, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->gating_einsum_w1, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->gating_einsum_w2, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->linear_w, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->pre_attention_norm_scale, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->post_attention_norm_scale, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->pre_ffw_norm_scale, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->post_ffw_norm_scale, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->query_norm_scale, ++seed, ctx, owners);
-  AllocateNonZero(vlayer->key_norm_scale, ++seed, ctx, owners);
+  TestVitModel model(ctx, /*num_layers=*/1, /*seed=*/1);
+  const ModelConfig& config = model.config;
+  const WeightsPtrs* weights = model.weights.get();
 
   const size_t pool_dim = config.vit_config.pool_dim;
   const size_t max_soft_tokens =
@@ -151,6 +207,8 @@ TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
 
     ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
         << tc.width << "x" << tc.height;
+    EXPECT_EQ(timing_info.image_tokens,
+              tc.expected_rows * pool_dim * pool_dim);
     for (size_t r = 0; r < image_tokens.Rows(); ++r) {
       double row_norm_sq = 0.0;
       const float* row = image_tokens.Row(r);
@@ -161,6 +219,72 @@ TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
       EXPECT_GT(row_norm_sq, 0.0)
           << tc.width << "x" << tc.height << " row " << r;
     }
+  }
+}
+
+TEST(VitGemma4Test, ElasticImageTokenBudgets) {
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/100, /*model_dim=*/64);
+  model.config.vit_config.seq_len = 2520;  // 280 default soft tokens.
+  const ModelConfig& config = model.config;
+  const WeightsPtrs& weights = *model.weights;
+  const size_t pool_area =
+      config.vit_config.pool_dim * config.vit_config.pool_dim;
+
+  ImageTokens image_tokens("image_tokens", Extents2D(280, config.model_dim),
+                           ctx.allocator, MatPadding::kOdd);
+  image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+
+  struct Case {
+    int width;
+    int height;
+    size_t budget;
+    size_t expected_rows;
+  };
+  const Case kCases[] = {
+      {256, 256, 70, 64},    // 8x8 pooled grid.
+      {256, 256, 140, 121},  // 11x11 pooled grid.
+      {256, 256, 280, 256},  // 16x16 pooled grid.
+      {256, 256, 0, 256},    // Model default (280).
+  };
+  for (const Case& tc : kCases) {
+    const Image img = MakeTestImage(tc.width, tc.height);
+    TimingInfo ti;
+    RuntimeConfig rc;
+    rc.max_image_tokens = tc.budget;
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+        config, rc, /*seq_len=*/64, weights, img, image_tokens, env, ti);
+    ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
+        << tc.width << "x" << tc.height << " budget=" << tc.budget;
+    EXPECT_EQ(ti.image_tokens, tc.expected_rows * pool_area);
+    ExpectFiniteNonZero(image_tokens);
+  }
+
+  // Explicit 280 must match default (0) bit-for-bit.
+  const Image sq_image = MakeTestImage(256, 256);
+  EXPECT_EQ(EncodeFresh(ctx, model, sq_image, 0, 280),
+            EncodeFresh(ctx, model, sq_image, 280, 280));
+
+  // Under-allocated image_tokens and unsupported budgets must fail fast.
+  ImageTokens small_tokens("small_tokens", Extents2D(70, config.model_dim),
+                           ctx.allocator, MatPadding::kOdd);
+  small_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+  TimingInfo ti;
+  RuntimeConfig over_cap;
+  over_cap.max_image_tokens = 140;
+  EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+                   config, over_cap, /*seq_len=*/64, weights, sq_image,
+                   small_tokens, env, ti),
+               "rows 121");
+
+  for (size_t bad_budget : {1u, 100u, 560u}) {
+    RuntimeConfig bad_rc;
+    bad_rc.max_image_tokens = bad_budget;
+    EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+                     config, bad_rc, /*seq_len=*/64, weights, sq_image,
+                     image_tokens, env, ti),
+                 "Unsupported max_image_tokens");
   }
 }
 
