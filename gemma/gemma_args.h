@@ -213,6 +213,11 @@ struct RuntimeConfig {
   // Embedding output dimension truncation (0 = full dimension). Only consulted
   // by `Gemma::ComputeEmbedding`.
   size_t embed_dim = 0;
+
+  // Max soft image tokens for Gemma 4 ViT (0 = model default; supported:
+  // 70, 140, 280). Callers must size `image_tokens` to at least
+  // `EffectiveMaxImageTokens`.
+  size_t max_image_tokens = 0;
 };
 
 struct InferenceArgs : public ArgsBase<InferenceArgs> {
@@ -249,6 +254,7 @@ struct InferenceArgs : public ArgsBase<InferenceArgs> {
   size_t mtp_draft_horizon;
   float mtp_confidence_threshold;
   size_t embed_dim;
+  size_t max_image_tokens;
 
   template <class Visitor>
   void ForEach(const Visitor& visitor) {
@@ -321,6 +327,10 @@ struct InferenceArgs : public ArgsBase<InferenceArgs> {
             2);
     visitor(embed_dim, "embed_dim", size_t{0},
             "Truncate embedding to this dimension (0 = full dimension).", 2);
+    visitor(max_image_tokens, "max_image_tokens", size_t{0},
+            "Max soft image tokens for Gemma 4 ViT (0 = model default; "
+            "supported: 70, 140, 280).",
+            2);
   }
 
   void CopyTo(RuntimeConfig& runtime_config) const {
@@ -358,6 +368,7 @@ struct InferenceArgs : public ArgsBase<InferenceArgs> {
     runtime_config.mtp_draft_horizon = mtp_draft_horizon;
     runtime_config.mtp_confidence_threshold = mtp_confidence_threshold;
     runtime_config.embed_dim = embed_dim;
+    runtime_config.max_image_tokens = max_image_tokens;
   }
 };
 

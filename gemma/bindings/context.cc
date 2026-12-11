@@ -172,13 +172,15 @@ int GemmaContext::GenerateInternal(const char* prompt_string,
 
   // generate
   std::vector<int> prompt;
-  const size_t pool_dim = model_config.vit_config.pool_dim;
+  const size_t image_tokens_rows =
+      image_data
+          ? EffectiveMaxImageTokens(model_config,
+                                    runtime_config.max_image_tokens)
+          : 0;
   ImageTokens image_tokens(
       "image_tokens",
-      image_data
-          ? Extents2D(model_config.vit_config.seq_len / (pool_dim * pool_dim),
-                      model_config.model_dim)
-          : Extents2D(0, 0),
+      image_data ? Extents2D(image_tokens_rows, model_config.model_dim)
+                 : Extents2D(0, 0),
       ctx.allocator, MatPadding::kOdd);
   if (image_data != nullptr) {
     HWY_ASSERT(IsVlmWrapping(model_config.wrapping));

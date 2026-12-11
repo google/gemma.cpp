@@ -112,11 +112,15 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
 
   const bool have_image = !inference.image_file.path.empty();
   Image image;
-  const size_t pool_dim = config.vit_config.pool_dim;
+  if (inference.max_image_tokens > 0 && !config.HasGemma4Vit()) {
+    HWY_WARN("--max_image_tokens is only supported for Gemma 4 ViT models.");
+  }
+  const size_t max_image_tokens =
+      have_image ? EffectiveMaxImageTokens(config, inference.max_image_tokens)
+                 : 0;
   ImageTokens image_tokens(
       "image_tokens",
-      have_image ? Extents2D(config.vit_config.seq_len / (pool_dim * pool_dim),
-                             config.model_dim)
+      have_image ? Extents2D(max_image_tokens, config.model_dim)
                  : Extents2D(0, 0),
       env.ctx.allocator, MatPadding::kOdd);
   image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
@@ -130,8 +134,10 @@ void ReplGemma(const GemmaArgs& args, const Gemma& gemma, KVCache& kv_cache,
       const size_t image_size = config.vit_config.image_size;
       image.Resize(image_size, image_size);
     }
-    RuntimeConfig runtime_config = {.verbosity = verbosity,
-                                    .use_spinning = args.threading.spin};
+    RuntimeConfig runtime_config = {
+        .verbosity = verbosity,
+        .use_spinning = args.threading.spin,
+        .max_image_tokens = inference.max_image_tokens};
     gemma.GenerateImageTokens(runtime_config, kv_cache.SeqLen(), image,
                               image_tokens, env, timing_info);
   }

@@ -117,18 +117,16 @@ static HWY_NOINLINE void EmbedImagePatchesGemma4(
     const WeightsPtrs& weights, Activations& activations, MatMulEnv& env) {
   const size_t model_dim = model_config.vit_config.model_dim;      // 768
   const size_t patch_width = model_config.vit_config.patch_width;  // 16
-  const size_t max_patches = model_config.vit_config.seq_len;      // 2520
   const size_t patch_area = patch_width * patch_width * 3;         // 768
   const hwy::Divisor div_patch_dim(patch_width);
 
   const size_t num_real_patches =
       (image.height() / patch_width) * (image.width() / patch_width);
-  HWY_ASSERT(num_real_patches <= max_patches);
+  HWY_ASSERT(num_real_patches == activations.x.Rows());
 
   MatStorageT<float> image_patches("patches",
-                                   Extents2D(max_patches, patch_area),
+                                   Extents2D(num_real_patches, patch_area),
                                    env.ctx.allocator, MatPadding::kOdd);
-  gcpp::ZeroInit(image_patches);
 
   for (size_t i = 0; i < num_real_patches; ++i) {
     float* row = image_patches.Row(i);
@@ -142,12 +140,13 @@ static HWY_NOINLINE void EmbedImagePatchesGemma4(
 
   CallUpcastedActivation(
       &weights.vit_img_pos_embedding, [&](const auto* pos_emb_t) {
+        const size_t max_pos = pos_emb_t->Rows() / 2;
         for (size_t i = 0; i < num_real_patches; ++i) {
           size_t y = i / real_patch_width;
           size_t x = i % real_patch_width;
 
-          HWY_DASSERT(x < 10240);
-          HWY_DASSERT(y < 10240);
+          HWY_ASSERT(x < max_pos);
+          HWY_ASSERT(y < max_pos);
 
           const auto* x_emb = pos_emb_t->Row(2 * x);
           const auto* y_emb = pos_emb_t->Row(2 * y + 1);
@@ -163,12 +162,10 @@ static HWY_NOINLINE void EmbedImagePatchesGemma4(
 
 class VitGemma4Attention {
  public:
-  VitGemma4Attention(size_t num_tokens, size_t num_real_patches,
-                     size_t layer_idx, Activations& activations,
-                     const LayerWeightsPtrs& layer, MatMulEnv& env,
-                     size_t real_patch_width)
-      : num_tokens_(num_tokens),
-        num_real_patches_(num_real_patches),
+  VitGemma4Attention(size_t num_real_patches, size_t layer_idx,
+                     Activations& activations, const LayerWeightsPtrs& layer,
+                     MatMulEnv& env, size_t real_patch_width)
+      : num_real_patches_(num_real_patches),
         activations_(activations),
         layer_(layer),
         layer_config_(layer.layer_config),
@@ -293,18 +290,19 @@ class VitGemma4Attention {
     const size_t kv_heads = layer_config_.kv_heads;
     const size_t qkv_dim = layer_config_.qkv_dim;
 
-    HWY_ASSERT(qkv.Rows() == num_tokens_);
+    HWY_ASSERT(qkv.Rows() == num_real_patches_);
     HWY_ASSERT(qkv.Cols() == (heads + 2 * kv_heads) * qkv_dim);
 
     // Q part:
-    MatPtrT<float> q_part("q_part", Extents2D(num_tokens_, heads * qkv_dim));
+    MatPtrT<float> q_part("q_part",
+                          Extents2D(num_real_patches_, heads * qkv_dim));
     q_part.SetPtr(qkv.Row(0), qkv.Stride());
     CallMatMul(activations_.attention.pre_att_rms_out, layer_.qkv_einsum_w1,
                /*bias=*/nullptr, env_, q_part);
 
     // KV part:
     MatPtrT<float> kv_part("kv_part",
-                           Extents2D(num_tokens_, 2 * kv_heads * qkv_dim));
+                           Extents2D(num_real_patches_, 2 * kv_heads * qkv_dim));
     kv_part.SetPtr(qkv.Row(0) + heads * qkv_dim, qkv.Stride());
     CallMatMul(activations_.attention.pre_att_rms_out, layer_.qkv_einsum_w2,
                /*bias=*/nullptr, env_, kv_part);
@@ -324,15 +322,9 @@ class VitGemma4Attention {
           for (size_t token = 0; token < num_tokens; ++token) {
             const float* HWY_RESTRICT src_q = qkv.Row(token) + src_q_offset;
             QType* HWY_RESTRICT dst_q = q_output.Row(token) + dst_q_offset;
-            if (token < num_real_patches_) {
-              for (size_t i = 0; i < qkv_dim; ++i) {
-                dst_q[i] = hwy::ConvertScalarTo<QType>(
-                    hwy::ConvertScalarTo<float>(src_q[i]) * query_scale);
-              }
-            } else {
-              for (size_t i = 0; i < qkv_dim; ++i) {
-                dst_q[i] = hwy::ConvertScalarTo<QType>(0.0f);
-              }
+            for (size_t i = 0; i < qkv_dim; ++i) {
+              dst_q[i] = hwy::ConvertScalarTo<QType>(
+                  hwy::ConvertScalarTo<float>(src_q[i]) * query_scale);
             }
           }
         });
@@ -480,21 +472,11 @@ class VitGemma4Attention {
     const size_t kRoundedKVDim = hwy::RoundUpTo(qkv_dim, 2 * kNF);
     auto& attn = activations_.attention;
     const size_t seq_len = static_cast<size_t>(attn.div_seq_len.GetDivisor());
-    if (attn.vit_K_T.Rows() >= seq_len) {
-      attn.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
-      attn.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
-    }
     const float query_scale = 1.0f;
-    ScaleQuery(attn.q, num_tokens_, heads, qkv_dim, query_scale, attn.q_bf);
-    TransposeKAndV(attn.q, num_tokens_, heads, qkv_dim, attn.vit_K_T,
+    ScaleQuery(attn.q, num_real_patches_, heads, qkv_dim, query_scale,
+               attn.q_bf);
+    TransposeKAndV(attn.q, num_real_patches_, heads, qkv_dim, attn.vit_K_T,
                    attn.vit_V_T);
-    // Zero-out the remaining query outputs to prevent garbage propagation
-    for (size_t token = num_real_patches_; token < num_tokens_; ++token) {
-      float* out_row = attn.att_out.Row(token);
-      for (size_t d = 0; d < heads * qkv_dim; ++d) {
-        out_row[d] = 0.0f;
-      }
-    }
     ComputeParams(num_real_patches_, num_real_patches_, heads, qkv_dim,
                   attn.q_bf, attn.vit_K_T, attn.vit_V_T, attn.att_out,
                   attn.flash_params);
@@ -534,7 +516,6 @@ class VitGemma4Attention {
   }
 
  private:
-  const size_t num_tokens_;
   const size_t num_real_patches_;
   Activations& activations_;
   const LayerWeightsPtrs& layer_;
@@ -548,16 +529,15 @@ class VitGemma4Attention {
   hwy::pool::Caller caller4_;
 };
 
-void VitGemma4TransformerLayer(size_t num_tokens, size_t num_real_patches,
-                               const size_t layer_idx,
+void VitGemma4TransformerLayer(size_t num_real_patches, const size_t layer_idx,
                                const LayerWeightsPtrs& layer,
                                Activations& activations, MatMulEnv& env,
                                size_t real_patch_width) {
   RMSNormBatched(activations.x, layer.pre_attention_norm_scale,
                  activations.attention.pre_att_rms_out, env.ctx);
 
-  VitGemma4Attention(num_tokens, num_real_patches, layer_idx, activations,
-                     layer, env, real_patch_width)();
+  VitGemma4Attention(num_real_patches, layer_idx, activations, layer, env,
+                     real_patch_width)();
 
   PostNorm(layer.layer_config.post_norm, layer.post_attention_norm_scale,
            activations.attention.att_sums, env.ctx);
@@ -579,57 +559,61 @@ void VitGemma4TransformerLayer(size_t num_tokens, size_t num_real_patches,
 void PrefillVitGemma4(const ModelConfig& model_config,
                       const WeightsPtrs& weights,
                       const RuntimeConfig& runtime_config, const Image& image,
-                      ImageTokens& image_tokens, Activations& activations,
-                      MatMulEnv& env) {
+                      ImageTokens& image_tokens, MatMulEnv& env) {
   PROFILER_ZONE("Gen.PrefillVitGemma4");
   AssertValidImage(model_config, image);
-  const size_t max_patches = model_config.vit_config.seq_len;      // 2520
   const size_t vit_model_dim = model_config.vit_config.model_dim;  // 768
+  const size_t patch_width = model_config.vit_config.patch_width;  // 16
   const size_t pooling_kernel_size = model_config.vit_config.pool_dim;
-  HWY_ASSERT(max_patches == activations.x.Rows());
+  const size_t max_soft_tokens =
+      EffectiveMaxImageTokens(model_config, runtime_config.max_image_tokens);
+  const size_t max_patches =
+      max_soft_tokens * pooling_kernel_size * pooling_kernel_size;
 
   // 1. Aspect-ratio-preserving resize
-  Image resized_image = image;
   int target_height, target_width;
-  GetAspectRatioPreservingSize(image.height(), image.width(),
-                               model_config.vit_config.patch_width,  // 16
-                               max_patches,
-                               pooling_kernel_size,
-                               target_height, target_width);
+  GetAspectRatioPreservingSize(image.height(), image.width(), patch_width,
+                               max_patches, pooling_kernel_size, target_height,
+                               target_width);
+
+  const size_t H_p = target_height / patch_width;
+  const size_t W_p = target_width / patch_width;
+  const size_t H_g = H_p / 3;
+  const size_t W_g = W_p / 3;
+  const size_t num_pooled_tokens = H_g * W_g;
+  const size_t num_real_patches = H_p * W_p;
+  HWY_ASSERT(num_pooled_tokens > 0 && num_pooled_tokens <= max_soft_tokens);
+  // Validate caller's image_tokens capacity before resizing.
+  image_tokens.OverrideRows(num_pooled_tokens);
+
+  Image resized_image = image;
   resized_image.ResizeBicubic(target_width, target_height);
+
+  // Size activations to num_real_patches to avoid padded compute.
+  const ModelConfig vit_config = GetVitConfig(model_config);
+  std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> vit_row_ptrs;
+  Activations activations(runtime_config, vit_config, num_real_patches,
+                          num_real_patches, env.ctx, vit_row_ptrs);
+  const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
+  activations.attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
+  activations.attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
 
   // 2. Embed patches & add position embeddings
   EmbedImagePatchesGemma4(resized_image, model_config, weights, activations,
                           env);
 
-  const size_t patch_width = model_config.vit_config.patch_width;  // 16
-  const size_t real_patch_width = target_width / patch_width;
-
-  const size_t num_real_patches = (resized_image.height() / patch_width) *
-                                  (resized_image.width() / patch_width);
-
   // 3. Go through all layers.
   for (size_t layer_idx = 0;
        layer_idx < model_config.vit_config.layer_configs.size(); ++layer_idx) {
-    VitGemma4TransformerLayer(max_patches, num_real_patches, layer_idx,
+    VitGemma4TransformerLayer(num_real_patches, layer_idx,
                               *weights.VitLayer(layer_idx), activations, env,
-                              real_patch_width);
+                              W_p);
   }
 
   // 4. Gemma 4 ViT has no final encoder norm (unlike PaliGemma/SigLIP which uses
   // LayerNorm with scale/bias). Output feeds directly into pooling.
 
   // 5. Pooling (3x3 average pooling)
-  const size_t H_p = target_height / patch_width;
-  const size_t W_p = target_width / patch_width;
-  const size_t H_g = H_p / 3;
-  const size_t W_g = W_p / 3;
-  const size_t num_pooled_tokens = H_g * W_g;
-  const size_t max_soft_tokens = max_patches / 9;  // 280
-
-  HWY_ASSERT(num_pooled_tokens > 0);
-  HWY_ASSERT(num_pooled_tokens <= max_soft_tokens);
-
   MatStorageT<float> pooled("pooled",
                             Extents2D(num_pooled_tokens, vit_model_dim),
                             env.ctx.allocator, MatPadding::kOdd);
@@ -662,7 +646,6 @@ void PrefillVitGemma4(const ModelConfig& model_config,
 
   // 7. Project to LLM space
   // Apply head embedding into image_tokens of size of the LLM kModelDim.
-  image_tokens.OverrideRows(num_pooled_tokens);
   CallMatMul(pooled, weights.vit_img_head_kernel,
              /*bias=*/nullptr, env, image_tokens);
 }

@@ -1861,16 +1861,16 @@ void GenerateImageTokensT(const ModelConfig& config,
     if (config.vit_config.layer_configs.empty()) {
       HWY_ABORT("Model does not support generating image tokens.");
     }
-    RuntimeConfig prefill_runtime_config = runtime_config;
-    prefill_runtime_config.prefill_tbatch_size =
-        num_tokens / (vit_config.pool_dim * vit_config.pool_dim);
-    Activations prefill_activations(runtime_config, vit_config, num_tokens,
-                                    num_tokens, env.ctx, env.row_ptrs);
-    // Weights are for the full PaliGemma model, not just the ViT part.
+    // Weights are for the full VLM model, not just the ViT part.
     if (config.HasGemma4Vit()) {
-      PrefillVitGemma4(config, weights, prefill_runtime_config, image,
-                       image_tokens, prefill_activations, env);
+      PrefillVitGemma4(config, weights, runtime_config, image, image_tokens,
+                       env);
     } else {
+      RuntimeConfig prefill_runtime_config = runtime_config;
+      prefill_runtime_config.prefill_tbatch_size =
+          num_tokens / (vit_config.pool_dim * vit_config.pool_dim);
+      Activations prefill_activations(runtime_config, vit_config, num_tokens,
+                                      num_tokens, env.ctx, env.row_ptrs);
       PrefillVit(config, weights, prefill_runtime_config, image, image_tokens,
                  prefill_activations, env);
     }
@@ -1881,7 +1881,11 @@ void GenerateImageTokensT(const ModelConfig& config,
   // `PrintResults` after prefill does not include the image token part.
   env.ctx.profiler.PrintResults();
 
-  timing_info.NotifyImageTokenDone(num_tokens);
+  const size_t timing_tokens =
+      config.HasGemma4Vit()
+          ? image_tokens.Rows() * vit_config.pool_dim * vit_config.pool_dim
+          : num_tokens;
+  timing_info.NotifyImageTokenDone(timing_tokens);
 }
 
 // Given the sum over `num_tokens` final-normed rows in `activations.pooled`

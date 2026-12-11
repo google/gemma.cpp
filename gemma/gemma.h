@@ -150,6 +150,24 @@ struct TimingInfo {
   int verbosity = 0;
 };
 
+// Returns the visual soft-token budget (0 = model default).
+inline size_t EffectiveMaxImageTokens(const ModelConfig& config,
+                                      size_t max_image_tokens) {
+  const size_t pool_dim = config.vit_config.pool_dim;
+  HWY_ASSERT(pool_dim > 0);
+  if (config.HasGemma4Vit() && max_image_tokens > 0) {
+    if (max_image_tokens != 70 && max_image_tokens != 140 &&
+        max_image_tokens != 280) {
+      HWY_ABORT(
+          "Unsupported max_image_tokens %zu for Gemma 4 ViT "
+          "(supported: 70, 140, 280).\n",
+          max_image_tokens);
+    }
+    return max_image_tokens;
+  }
+  return config.vit_config.seq_len / (pool_dim * pool_dim);
+}
+
 // Buffers for `Gemma::ComputeEmbeddings`, reused by subsequent calls that fit
 // within their capacity. Use one per concurrent caller.
 struct EmbeddingsWorkspace {
@@ -206,7 +224,9 @@ class Gemma {
                      AllQueries& all_queries, MatMulEnv& env,
                      TimingInfo& timing_info) const;
 
-  // Generates the image tokens by running the image encoder ViT.
+  // Generates image tokens via the ViT encoder. For Gemma 4 ViT, `image_tokens`
+  // must hold at least `EffectiveMaxImageTokens` rows and is resized to the
+  // actual pooled count.
   void GenerateImageTokens(const RuntimeConfig& runtime_config, size_t seq_len,
                            const Image& image, ImageTokens& image_tokens,
                            MatMulEnv& env, TimingInfo& timing_info) const;
