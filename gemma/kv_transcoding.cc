@@ -116,15 +116,31 @@ int8_t Quantize(float v, float inv_scale) {
   return hwy::ConvertScalarTo<int8_t>(scaled);
 }
 
-template <typename DecodeKFn, typename DecodeVFn>
-inline void DecodeTileWithFn(size_t qkv_dim, DecodedTile* out,
-                             const DecodeKFn& decode_k,
-                             const DecodeVFn& decode_v) {
+template <typename T>
+HWY_INLINE T LoadUnaligned(const char* base, size_t index) {
+  T value;
+  hwy::CopyBytes<sizeof(T)>(base + index * sizeof(T), &value);
+  return value;
+}
+
+HWY_INLINE float LoadBF16AsF32(const char* base, size_t index) {
+  return hwy::ConvertScalarTo<float>(LoadUnaligned<gcpp::BF16>(base, index));
+}
+
+template <typename DecodeKFn>
+inline void DecodeKWithFn(size_t qkv_dim, hwy::Span<float> out_k,
+                          const DecodeKFn& decode_k) {
   for (size_t token = 0; token < kTileSize; ++token) {
+    float* dst = out_k.data() + token * qkv_dim;
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
-      out->k_elem(token, dim) = decode_k(dim, token);
+      dst[dim] = decode_k(dim, token);
     }
   }
+}
+
+template <typename DecodeVFn>
+inline void DecodeVWithFn(size_t qkv_dim, DecodedTile* out,
+                          const DecodeVFn& decode_v) {
   for (size_t token = 0; token < kTileSize; ++token) {
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
       out->v_elem(token, dim) = decode_v(dim, token);
@@ -394,89 +410,121 @@ void EncodeTileInt8VNNI(size_t qkv_dim, const DecodedTile& decoded,
       });
 }
 
-void DecodeTileInt8VNNI(size_t qkv_dim, hwy::Span<const char> encoded_tile_data,
-                        DecodedTile* out) {
+void DecodeTileKInt8VNNI(size_t qkv_dim,
+                         hwy::Span<const char> encoded_tile_data,
+                         hwy::Span<float> out_k) {
   const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
-  const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
-
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
+  const char* k_scales_bytes =
+      encoded_tile_data.data() + 2 * qkv_dim * kTileSize;
+  float k_scales[kTileSize];
+  for (size_t token = 0; token < kTileSize; ++token) {
+    k_scales[token] = LoadBF16AsF32(k_scales_bytes, token);
+  }
   auto KOffset_VNNI = [&](size_t dim, size_t token) {
     return (dim / 4) * kTileSize * 4 + token * 4 + (dim % 4);
   };
+  DecodeKWithFn(qkv_dim, out_k, [&](size_t dim, size_t token) HWY_ATTR {
+    return k_data[KOffset_VNNI(dim, token)] * k_scales[token];
+  });
+}
+
+void DecodeTileInt8VNNI(size_t qkv_dim, hwy::Span<const char> encoded_tile_data,
+                        DecodedTile* out) {
+  DecodeTileKInt8VNNI(qkv_dim, encoded_tile_data,
+                      hwy::Span<float>(out->k.data(), out->k.size()));
+  const int8_t* v_data =
+      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data()) +
+      qkv_dim * kTileSize;
+  const gcpp::KV_microscale_t* v_scales =
+      HWY_RCAST_ALIGNED(const gcpp::KV_microscale_t*,
+                        v_data + kTileSize * qkv_dim) +
+      kTileSize;
   auto VOffset_VNNI = [&](size_t dim, size_t token) {
     return (token / 4) * qkv_dim * 4 + dim * 4 + (token % 4);
   };
+  DecodeVWithFn(qkv_dim, out, [&](size_t dim, size_t token) HWY_ATTR {
+    float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
+    return v_data[VOffset_VNNI(dim, token)] * scale;
+  });
+}
 
-  DecodeTileWithFn(
-      qkv_dim, out,
-      [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(k_scales[token]);
-        return k_data[KOffset_VNNI(dim, token)] * scale;
-      },
-      [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
-        return v_data[VOffset_VNNI(dim, token)] * scale;
-      });
+void DecodeTileKF32(bool transposed, size_t qkv_dim,
+                    hwy::Span<const char> encoded_tile_data,
+                    hwy::Span<float> out_k) {
+  const char* bytes = encoded_tile_data.data();
+  DecodeKWithFn(qkv_dim, out_k, [&](size_t dim, size_t token) HWY_ATTR {
+    return LoadUnaligned<float>(bytes,
+                                KOffset(transposed, qkv_dim, dim, token));
+  });
 }
 
 void DecodeTileF32(bool transposed, size_t qkv_dim,
                    hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
+  DecodeTileKF32(transposed, qkv_dim, encoded_tile_data,
+                 hwy::Span<float>(out->k.data(), out->k.size()));
   const float* data = HWY_RCAST_ALIGNED(const float*, encoded_tile_data.data());
   const size_t v_start = qkv_dim * kTileSize;
-  DecodeTileWithFn(
-      qkv_dim, out,
-      [&](size_t dim, size_t token)
-          HWY_ATTR { return data[KOffset(transposed, qkv_dim, dim, token)]; },
-      [&](size_t dim, size_t token) HWY_ATTR {
-        return data[v_start + VOffset(transposed, qkv_dim, dim, token)];
-      });
+  DecodeVWithFn(qkv_dim, out, [&](size_t dim, size_t token) HWY_ATTR {
+    return data[v_start + VOffset(transposed, qkv_dim, dim, token)];
+  });
+}
+
+void DecodeTileKBF16(bool transposed, size_t qkv_dim,
+                     hwy::Span<const char> encoded_tile_data,
+                     hwy::Span<float> out_k) {
+  const char* bytes = encoded_tile_data.data();
+  DecodeKWithFn(qkv_dim, out_k, [&](size_t dim, size_t token) HWY_ATTR {
+    return LoadBF16AsF32(bytes, KOffset(transposed, qkv_dim, dim, token));
+  });
 }
 
 void DecodeTileBF16(bool transposed, size_t qkv_dim,
                     hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
+  DecodeTileKBF16(transposed, qkv_dim, encoded_tile_data,
+                  hwy::Span<float>(out->k.data(), out->k.size()));
   const gcpp::BF16* data =
       HWY_RCAST_ALIGNED(const gcpp::BF16*, encoded_tile_data.data());
   const size_t v_start = qkv_dim * kTileSize;
-  DecodeTileWithFn(
-      qkv_dim, out,
-      [&](size_t dim, size_t token) HWY_ATTR {
-        return hwy::ConvertScalarTo<float>(
-            data[KOffset(transposed, qkv_dim, dim, token)]);
-      },
-      [&](size_t dim, size_t token) HWY_ATTR {
-        return hwy::ConvertScalarTo<float>(
-            data[v_start + VOffset(transposed, qkv_dim, dim, token)]);
-      });
+  DecodeVWithFn(qkv_dim, out, [&](size_t dim, size_t token) HWY_ATTR {
+    return hwy::ConvertScalarTo<float>(
+        data[v_start + VOffset(transposed, qkv_dim, dim, token)]);
+  });
+}
+
+void DecodeTileKBF16MatrixAccumulation(size_t qkv_dim,
+                                       hwy::Span<const char> encoded_tile_data,
+                                       hwy::Span<float> out_k) {
+  const char* bytes = encoded_tile_data.data();
+  const size_t num_groups = kTileSize / 8;
+  const size_t num_ch_groups = qkv_dim / 4;
+
+  for (size_t ch_g = 0; ch_g < num_ch_groups; ++ch_g) {
+    for (size_t g = 0; g < num_groups; ++g) {
+      const size_t base_offset = ch_g * 128 + g * 32;
+      // Unpack K (8x4 block, token-major)
+      for (size_t t_in_g = 0; t_in_g < 8; ++t_in_g) {
+        const size_t token = g * 8 + t_in_g;
+        float* dst = out_k.data() + token * qkv_dim + ch_g * 4;
+        for (size_t ch_in_g = 0; ch_in_g < 4; ++ch_in_g) {
+          dst[ch_in_g] =
+              LoadBF16AsF32(bytes, base_offset + t_in_g * 4 + ch_in_g);
+        }
+      }
+    }
+  }
 }
 
 void DecodeTileBF16MatrixAccumulation(size_t qkv_dim,
                                       hwy::Span<const char> encoded_tile_data,
                                       DecodedTile* out) {
+  DecodeTileKBF16MatrixAccumulation(
+      qkv_dim, encoded_tile_data,
+      hwy::Span<float>(out->k.data(), out->k.size()));
   const gcpp::BF16* data =
       HWY_RCAST_ALIGNED(const gcpp::BF16*, encoded_tile_data.data());
   const size_t tile_size = out->tile_size;
   const size_t v_start = qkv_dim * tile_size;
-  const size_t num_groups = tile_size / 8;
-  const size_t num_ch_groups = qkv_dim / 4;
-
-  for (size_t ch_g = 0; ch_g < num_ch_groups; ++ch_g) {
-    for (size_t g = 0; g < num_groups; ++g) {
-      size_t base_offset = ch_g * 128 + g * 32;
-      // Unpack K (8x4 block, token-major)
-      for (size_t t_in_g = 0; t_in_g < 8; ++t_in_g) {
-        size_t token = g * 8 + t_in_g;
-        for (size_t ch_in_g = 0; ch_in_g < 4; ++ch_in_g) {
-          size_t dim = ch_g * 4 + ch_in_g;
-          out->k_elem(token, dim) = hwy::ConvertScalarTo<float>(
-              data[base_offset + t_in_g * 4 + ch_in_g]);
-        }
-      }
-    }
-  }
 
   // Unpack V (Contiguous SV-Blocked Layout)
   for (size_t t = 0; t < tile_size; ++t) {
@@ -497,26 +545,55 @@ void DecodeTileBF16MatrixAccumulation(size_t qkv_dim,
   }
 }
 
+void DecodeTileKInt8MatrixAccumulation(size_t qkv_dim,
+                                       hwy::Span<const char> encoded_tile_data,
+                                       hwy::Span<float> out_k) {
+  HWY_DASSERT(qkv_dim % 8 == 0);
+  const int8_t* k_data =
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
+  const char* k_scales_bytes =
+      encoded_tile_data.data() + 2 * qkv_dim * kTileSize;
+  float k_scales[kTileSize];
+  for (size_t token = 0; token < kTileSize; ++token) {
+    k_scales[token] = LoadBF16AsF32(k_scales_bytes, token);
+  }
+
+  // Scan K in sequential 64-byte `(ch_g, tg8)` 8x8 block order.
+  const size_t num_ch_groups = qkv_dim / 8;
+  for (size_t ch_g = 0; ch_g < num_ch_groups; ++ch_g) {
+    for (size_t tg8 = 0; tg8 < kTileSize / 8; ++tg8) {
+      const size_t token_base = tg8 * 8;
+      const int8_t* block =
+          k_data + MatrixAccumulationOffset_Int8(qkv_dim, ch_g * 8, token_base);
+      for (size_t r = 0; r < 8; ++r) {
+        const float scale_k = k_scales[token_base + r];
+        const int8_t* row = block + r * 8;
+        float* dst = out_k.data() + (token_base + r) * qkv_dim + ch_g * 8;
+        for (size_t c = 0; c < 8; ++c) {
+          dst[c] = row[c] * scale_k;
+        }
+      }
+    }
+  }
+}
+
 void DecodeTileInt8MatrixAccumulation(size_t qkv_dim,
                                       hwy::Span<const char> encoded_tile_data,
                                       DecodedTile* out) {
-  HWY_DASSERT(qkv_dim % 8 == 0);
-  const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
-  const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
+  DecodeTileKInt8MatrixAccumulation(
+      qkv_dim, encoded_tile_data,
+      hwy::Span<float>(out->k.data(), out->k.size()));
+  const int8_t* v_data =
+      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data()) +
+      qkv_dim * kTileSize;
+  const gcpp::KV_microscale_t* v_scales =
+      HWY_RCAST_ALIGNED(const gcpp::KV_microscale_t*,
+                        v_data + kTileSize * qkv_dim) +
+      kTileSize;
 
   for (size_t token = 0; token < kTileSize; ++token) {
-    float scale_k = hwy::ConvertScalarTo<float>(k_scales[token]);
     float scale_v = hwy::ConvertScalarTo<float>(v_scales[token]);
-
     for (size_t dim = 0; dim < qkv_dim; ++dim) {
-      size_t k_offset = MatrixAccumulationOffset_Int8(qkv_dim, dim, token);
-      out->k_elem(token, dim) = k_data[k_offset] * scale_k;
-
       // V transposed layout (channel-major within 2-token blocks)
       size_t v_offset = VMatrixAccumulationOffset_Int8(qkv_dim, token, dim);
       out->v_elem(token, dim) = v_data[v_offset] * scale_v;
@@ -524,26 +601,37 @@ void DecodeTileInt8MatrixAccumulation(size_t qkv_dim,
   }
 }
 
+void DecodeTileKInt8(bool transposed, size_t qkv_dim,
+                     hwy::Span<const char> encoded_tile_data,
+                     hwy::Span<float> out_k) {
+  const int8_t* k_data =
+      reinterpret_cast<const int8_t*>(encoded_tile_data.data());
+  const char* k_scales_bytes =
+      encoded_tile_data.data() + 2 * qkv_dim * kTileSize;
+  float k_scales[kTileSize];
+  for (size_t token = 0; token < kTileSize; ++token) {
+    k_scales[token] = LoadBF16AsF32(k_scales_bytes, token);
+  }
+  DecodeKWithFn(qkv_dim, out_k, [&](size_t dim, size_t token) HWY_ATTR {
+    return k_data[KOffset(transposed, qkv_dim, dim, token)] * k_scales[token];
+  });
+}
+
 void DecodeTileInt8(bool transposed, size_t qkv_dim,
                     hwy::Span<const char> encoded_tile_data, DecodedTile* out) {
-  const int8_t* k_data =
-      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data());
-  const int8_t* v_data = k_data + qkv_dim * kTileSize;
-  const gcpp::KV_microscale_t* scales = HWY_RCAST_ALIGNED(
-      const gcpp::KV_microscale_t*, v_data + kTileSize * qkv_dim);
-  const gcpp::KV_microscale_t* k_scales = scales;
-  const gcpp::KV_microscale_t* v_scales = scales + kTileSize;
-
-  DecodeTileWithFn(
-      qkv_dim, out,
-      [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(k_scales[token]);
-        return k_data[KOffset(transposed, qkv_dim, dim, token)] * scale;
-      },
-      [&](size_t dim, size_t token) HWY_ATTR {
-        float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
-        return v_data[VOffset(transposed, qkv_dim, dim, token)] * scale;
-      });
+  DecodeTileKInt8(transposed, qkv_dim, encoded_tile_data,
+                  hwy::Span<float>(out->k.data(), out->k.size()));
+  const int8_t* v_data =
+      HWY_RCAST_ALIGNED(const int8_t*, encoded_tile_data.data()) +
+      qkv_dim * kTileSize;
+  const gcpp::KV_microscale_t* v_scales =
+      HWY_RCAST_ALIGNED(const gcpp::KV_microscale_t*,
+                        v_data + kTileSize * qkv_dim) +
+      kTileSize;
+  DecodeVWithFn(qkv_dim, out, [&](size_t dim, size_t token) HWY_ATTR {
+    float scale = hwy::ConvertScalarTo<float>(v_scales[token]);
+    return v_data[VOffset(transposed, qkv_dim, dim, token)] * scale;
+  });
 }
 
 }  // namespace
@@ -605,6 +693,43 @@ bool DecodeTile(KVEncoding encoding, hwy::Span<const char> encoded_tile_data,
       DecodeTileInt8MatrixAccumulation(qkv_dim, encoded_tile_data, out);
       return true;
     }
+    default:
+      return false;
+  }
+}
+
+bool DecodeTileK(KVEncoding encoding, hwy::Span<const char> encoded_tile_data,
+                 size_t qkv_dim, hwy::Span<float> out_k) {
+  std::optional<size_t> required_size_or = GetTileSizeBytes(encoding, qkv_dim);
+  if (!required_size_or.has_value()) return false;
+  if (encoded_tile_data.data() == nullptr || out_k.data() == nullptr ||
+      encoded_tile_data.size() < *required_size_or ||
+      out_k.size() < kTileSize * qkv_dim) {
+    return false;
+  }
+  const bool transposed = IsTransposed(encoding);
+  switch (encoding) {
+    case gcpp::KVEncoding::kF32:
+    case gcpp::KVEncoding::kF32TwoTranspositions:
+      DecodeTileKF32(transposed, qkv_dim, encoded_tile_data, out_k);
+      return true;
+    case gcpp::KVEncoding::kBF16:
+    case gcpp::KVEncoding::kBF16TwoTranspositions:
+      DecodeTileKBF16(transposed, qkv_dim, encoded_tile_data, out_k);
+      return true;
+    case gcpp::KVEncoding::kBF16MatrixAccumulation:
+      DecodeTileKBF16MatrixAccumulation(qkv_dim, encoded_tile_data, out_k);
+      return true;
+    case gcpp::KVEncoding::kInt8:
+    case gcpp::KVEncoding::kInt8TwoTranspositions:
+      DecodeTileKInt8(transposed, qkv_dim, encoded_tile_data, out_k);
+      return true;
+    case gcpp::KVEncoding::kInt8VNNITwoTranspositions:
+      DecodeTileKInt8VNNI(qkv_dim, encoded_tile_data, out_k);
+      return true;
+    case gcpp::KVEncoding::kInt8MatrixAccumulation:
+      DecodeTileKInt8MatrixAccumulation(qkv_dim, encoded_tile_data, out_k);
+      return true;
     default:
       return false;
   }

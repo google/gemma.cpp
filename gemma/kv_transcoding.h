@@ -54,6 +54,15 @@ bool DecodeTile(gcpp::KVEncoding encoding,
                 hwy::Span<const char> encoded_tile_data, size_t qkv_dim,
                 DecodedTile* out);
 
+// Decodes only a single tile's K data from its encoded byte buffer into
+// `[KVCache::kTileSize, qkv_dim]` row-major `float32` values in `out_k`. Safe
+// on unaligned `encoded_tile_data` spans. Returns false if `encoding` is
+// unsupported, `encoded_tile_data` is too small, or `out_k.size()` is smaller
+// than `KVCache::kTileSize * qkv_dim`.
+bool DecodeTileK(gcpp::KVEncoding encoding,
+                 hwy::Span<const char> encoded_tile_data, size_t qkv_dim,
+                 hwy::Span<float> out_k);
+
 // Encodes a single tile's K and V data from standard float32 into the target
 // encoding. Returns false if the encoding is unsupported.
 bool EncodeTile(gcpp::KVEncoding encoding, const DecodedTile& decoded,

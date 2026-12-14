@@ -72,6 +72,73 @@ TEST_P(KVEncodingTest, EncodeDecodeRoundTrip) {
   EXPECT_THAT(decoded.v, Pointwise(FloatNear(param.tolerance), original.v));
 }
 
+DecodedTile MakeSyntheticDecodedTile(size_t qkv_dim, size_t tile_size) {
+  DecodedTile tile(qkv_dim, tile_size);
+  for (size_t token = 0; token < tile_size; ++token) {
+    for (size_t dim = 0; dim < qkv_dim; ++dim) {
+      const float i = static_cast<float>(dim * tile_size + token);
+      tile.k_elem(token, dim) = std::sin(i * 0.23f) * (1.0f + 0.1f * token);
+      tile.v_elem(token, dim) = std::cos(i * 0.41f);
+    }
+  }
+  return tile;
+}
+
+TEST_P(KVEncodingTest, DecodeTileKMatchesDecodeTileAcrossEncodings) {
+  const auto& param = GetParam();
+  constexpr size_t kTileSize = KVCache::kTileSize;
+  constexpr size_t qkv_dim = 256;
+
+  const DecodedTile original = MakeSyntheticDecodedTile(qkv_dim, kTileSize);
+  std::optional<size_t> tile_size_bytes =
+      GetTileSizeBytes(param.encoding, qkv_dim);
+  ASSERT_TRUE(tile_size_bytes.has_value());
+
+  hwy::AlignedVector<char> encoded(*tile_size_bytes, 0);
+  ASSERT_TRUE(EncodeTile(param.encoding, original, qkv_dim,
+                         hwy::Span<char>(encoded.data(), encoded.size())));
+
+  DecodedTile full_decoded(qkv_dim, kTileSize);
+  ASSERT_TRUE(DecodeTile(param.encoding,
+                         hwy::Span<const char>(encoded.data(), encoded.size()),
+                         qkv_dim, &full_decoded));
+
+  std::vector<float> k_decoded(kTileSize * qkv_dim, 0.0f);
+  EXPECT_TRUE(DecodeTileK(
+      param.encoding, hwy::Span<const char>(encoded.data(), encoded.size()),
+      qkv_dim, hwy::Span<float>(k_decoded.data(), k_decoded.size())));
+  EXPECT_THAT(k_decoded, ::testing::ElementsAreArray(full_decoded.k));
+}
+
+TEST_P(KVEncodingTest, DecodeTileKHandlesUnalignedInputAcrossEncodings) {
+  const auto& param = GetParam();
+  constexpr size_t kTileSize = KVCache::kTileSize;
+  constexpr size_t qkv_dim = 256;
+
+  const DecodedTile original = MakeSyntheticDecodedTile(qkv_dim, kTileSize);
+  std::optional<size_t> tile_size_bytes =
+      GetTileSizeBytes(param.encoding, qkv_dim);
+  ASSERT_TRUE(tile_size_bytes.has_value());
+
+  hwy::AlignedVector<char> encoded(*tile_size_bytes, 0);
+  ASSERT_TRUE(EncodeTile(param.encoding, original, qkv_dim,
+                         hwy::Span<char>(encoded.data(), encoded.size())));
+
+  DecodedTile full_decoded(qkv_dim, kTileSize);
+  ASSERT_TRUE(DecodeTile(param.encoding,
+                         hwy::Span<const char>(encoded.data(), encoded.size()),
+                         qkv_dim, &full_decoded));
+
+  std::vector<char> unaligned(*tile_size_bytes + 1, 0);
+  std::copy(encoded.begin(), encoded.end(), unaligned.begin() + 1);
+  std::vector<float> k_unaligned(kTileSize * qkv_dim, 0.0f);
+  EXPECT_TRUE(DecodeTileK(
+      param.encoding,
+      hwy::Span<const char>(unaligned.data() + 1, *tile_size_bytes), qkv_dim,
+      hwy::Span<float>(k_unaligned.data(), k_unaligned.size())));
+  EXPECT_THAT(k_unaligned, ::testing::ElementsAreArray(full_decoded.k));
+}
+
 TEST_P(KVEncodingTest, SizeChecks) {
   const auto& param = GetParam();
   constexpr size_t kTileSize = KVCache::kTileSize;
@@ -92,6 +159,12 @@ TEST_P(KVEncodingTest, SizeChecks) {
                             hwy::Span<const char>(too_small_encoded.data(),
                                                   too_small_encoded.size()),
                             qkv_dim, &decoded));
+    std::vector<float> out_k(kTileSize * qkv_dim, 0.0f);
+    EXPECT_FALSE(DecodeTileK(param.encoding,
+                             hwy::Span<const char>(too_small_encoded.data(),
+                                                   too_small_encoded.size()),
+                             qkv_dim,
+                             hwy::Span<float>(out_k.data(), out_k.size())));
   }
 
   // A DecodedTile whose shape doesn't match the encoding is rejected.
@@ -105,6 +178,17 @@ TEST_P(KVEncodingTest, SizeChecks) {
   EXPECT_FALSE(DecodeTile(param.encoding,
                           hwy::Span<const char>(encoded.data(), encoded.size()),
                           qkv_dim, nullptr));
+  std::vector<float> too_small_k(kTileSize * qkv_dim - 1, 0.0f);
+  EXPECT_FALSE(DecodeTileK(
+      param.encoding, hwy::Span<const char>(encoded.data(), encoded.size()),
+      qkv_dim, hwy::Span<float>(too_small_k.data(), too_small_k.size())));
+  std::vector<float> valid_k(kTileSize * qkv_dim, 0.0f);
+  EXPECT_FALSE(
+      DecodeTileK(param.encoding, hwy::Span<const char>(nullptr, required_size),
+                  qkv_dim, hwy::Span<float>(valid_k.data(), valid_k.size())));
+  EXPECT_FALSE(DecodeTileK(
+      param.encoding, hwy::Span<const char>(encoded.data(), encoded.size()),
+      qkv_dim, hwy::Span<float>(nullptr, kTileSize * qkv_dim)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
