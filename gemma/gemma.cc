@@ -1730,6 +1730,8 @@ static void GenerateTWithContinuousBatching(
   hwy::BitSet4096<> non_eos;
   const SampleFunc sample_token =
       ChooseSampleFunc(runtime_config, engine, env.ctx);
+  // Remaining generation steps per active slot in `qbatch`.
+  std::vector<size_t> remaining_tokens(qbatch.Size(), 0);
 
   size_t query_inserted = 0;
   while (non_eos.Any() || query_inserted < all_queries.NumQueries()) {
@@ -1757,12 +1759,28 @@ static void GenerateTWithContinuousBatching(
         non_eos.Set(qi);
         StreamAndUpdateEOSAfterPrefill(config, runtime_config, qbatch, non_eos,
                                        qi);
+
+        const size_t seq_len = qbatch.KV(qi).SeqLen();
+        const size_t prompt_end =
+            qbatch.InitialPos(qi) + qbatch.Prompt(qi).size();
+        const size_t max_possible =
+            prompt_end < seq_len ? seq_len - prompt_end : 0;
+        remaining_tokens[qi] =
+            HWY_MIN(runtime_config.max_generated_tokens, max_possible);
+        if (remaining_tokens[qi] == 0) non_eos.Clear(qi);
       }
     }
+
+    if (!non_eos.Any()) continue;
 
     Transformer(config, runtime_config, weights, activations, qbatch, env);
     SampleAndStream(config, runtime_config, weights, sample_token, activations,
                     qbatch, env, non_eos, timing_info);
+
+    non_eos.Foreach([&](size_t qi) {
+      HWY_DASSERT(remaining_tokens[qi] > 0);
+      if (--remaining_tokens[qi] == 0) non_eos.Clear(qi);
+    });
   }
   timing_info.NotifyGenerateDone();
 }
