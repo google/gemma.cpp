@@ -172,24 +172,29 @@ int GemmaContext::GenerateInternal(const char* prompt_string,
 
   // generate
   std::vector<int> prompt;
-  const size_t pool_dim = model_config.vit_config.pool_dim;
+  const size_t image_tokens_rows =
+      image_data
+          ? EffectiveMaxImageTokens(model_config,
+                                    runtime_config.max_image_tokens)
+          : 0;
   ImageTokens image_tokens(
       "image_tokens",
-      image_data
-          ? Extents2D(model_config.vit_config.seq_len / (pool_dim * pool_dim),
-                      model_config.model_dim)
-          : Extents2D(0, 0),
+      image_data ? Extents2D(image_tokens_rows, model_config.model_dim)
+                 : Extents2D(0, 0),
       ctx.allocator, MatPadding::kOdd);
   if (image_data != nullptr) {
-    HWY_ASSERT(IsVlmWrapping(model_config.wrapping));
+    HWY_ASSERT(IsVlmWrapping(model_config.wrapping) ||
+               !model_config.vit_config.layer_configs.empty());
 
     Image image;
     image.Set(image_width, image_height, static_cast<const float*>(image_data));
 
-    // We may need to resize the supplied image depending on whether we're using
-    // PaliGemma or Gemma 3.
-    const size_t image_size = model_config.vit_config.image_size;
-    image.Resize(image_size, image_size);
+    // PaliGemma / Gemma 3 expect a fixed square size; Gemma 4 ViT resizes
+    // preserving aspect ratio inside GenerateImageTokens.
+    if (!model_config.HasGemma4Vit()) {
+      const size_t image_size = model_config.vit_config.image_size;
+      image.Resize(image_size, image_size);
+    }
 
     // Use the existing runtime_config defined earlier in the function.
     // RuntimeConfig runtime_config = { ... }; // This was already defined
