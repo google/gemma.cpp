@@ -1000,9 +1000,16 @@ def export_gemma4_lm_sbs(
     both_names = param_name + "::" + sbs_name
     metadata.append((both_names, data.dtype, data.shape, scale))
 
+    is_eg2_vit_linear = is_eg2 and sbs_name.startswith((
+        "vit_qkv1_w",
+        "vit_qkv2_w",
+        "vit_att_ein",
+        "vit_gate_ein",
+        "vit_linear_w",
+    ))
     if (is_eg2 and is_norm) or _is_float_param(sbs_name):
       packed = configs.Type.kF32
-    elif _is_bf16_param(sbs_name):
+    elif _is_bf16_param(sbs_name) and not is_eg2_vit_linear:
       packed = configs.Type.kBF16
     else:
       packed = target_weight_type

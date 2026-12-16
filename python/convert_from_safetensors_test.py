@@ -198,6 +198,8 @@ class ConvertFromSafetensorsTest(absltest.TestCase):
     for model_spec, expected_llm_type in (
         ("embeddinggemma2-bf16-pt", configs.Type.kBF16),
         ("embeddinggemma2-sfp-pt", configs.Type.kSFP),
+        ("embeddinggemma2-q4_0-pt", configs.Type.kQ4_0),
+        ("embeddinggemma2-mxfp4-pt", configs.Type.kMXFP4),
     ):
       with self.subTest(model_spec=model_spec):
         tmpdir = self.create_tempdir().full_path
@@ -260,6 +262,13 @@ class ConvertFromSafetensorsTest(absltest.TestCase):
             ("default_proj", (16, 32)),
             ("img_emb_kernel", (16, 48)),
             ("img_head_kernel", (32, 16)),
+        ):
+          mat = reader.find_mat(name)
+          self.assertIsNotNone(mat, msg=f"Missing tensor {name}")
+          self.assertEqual(mat.type, configs.Type.kBF16, msg=name)
+          self.assertEqual((mat.rows, mat.cols), expected_rc, msg=name)
+
+        for name, expected_rc in (
             ("vit_att_ein_0", (16, 16)),
             ("vit_qkv1_w_0", (16, 16)),
             ("vit_qkv2_w_1", (32, 16)),
@@ -268,7 +277,7 @@ class ConvertFromSafetensorsTest(absltest.TestCase):
         ):
           mat = reader.find_mat(name)
           self.assertIsNotNone(mat, msg=f"Missing tensor {name}")
-          self.assertEqual(mat.type, configs.Type.kBF16, msg=name)
+          self.assertEqual(mat.type, expected_llm_type, msg=name)
           self.assertEqual((mat.rows, mat.cols), expected_rc, msg=name)
 
         for name in ("qkv_ein_0", "gating_ein_0", "linear_w_0"):
