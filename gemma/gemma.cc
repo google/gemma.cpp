@@ -152,8 +152,7 @@ HWY_NOINLINE void TransformerLayer(const size_t num_tokens,
                      /*is_attention=*/false, env.ctx);
   const Model m = activations.attention.config.model;
   if (layer_config.ple_dim > 0) {
-    const size_t ple_rows =
-        IsEmbeddingGemma2(m) ? activations.x.Rows() : num_tokens;
+    const size_t ple_rows = activations.x.Rows();
     // 1. Gate: [batch, model_dim] @ [model_dim, ple_dim] -> [batch, ple_dim]
     // Use activations.x_bf to convert activations.x
     for (size_t r = 0; r < ple_rows; ++r) {

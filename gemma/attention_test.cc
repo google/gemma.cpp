@@ -627,6 +627,131 @@ void TestOutOfRangeTokenAborts() {
 #endif  // GTEST_HAS_DEATH_TEST
 }
 
+void CheckGemma4BatchedDecodeMatchesSingle(TestState& state, Model model) {
+  ModelConfig config(model, Type::kBF16, PromptWrapping::GEMMA_IT);
+  config.num_layers = 1;
+  config.model_dim = 64;
+  config.vocab_size = 64;
+  config.max_seq_len = 16;
+  config.ple_dim = (model == Model::GEMMA4_2B_LM) ? 64 : 0;
+  config.layer_configs.resize(1);
+  config.attention_window_sizes = {16};
+  LayerConfig& lc = config.layer_configs[0];
+  lc.model_dim = config.model_dim;
+  lc.ple_dim = config.ple_dim;
+  lc.heads = 2;
+  lc.kv_heads = 1;
+  lc.qkv_dim = 32;
+  lc.ff_hidden_dim = (model == Model::GEMMA4_26B_MOE) ? 704 : 64;
+  if (lc.IsMoE()) {
+    lc.num_experts = 4;
+    lc.num_experts_per_datapoint = 2;
+  }
+
+  WeightsPtrs weights(config);
+  std::vector<MatOwner> owners;
+  uint64_t seed = 100;
+  LayerWeightsPtrs* layer = weights.GetLayer(0);
+  layer->ForEachTensor(nullptr, nullptr, [&](const TensorArgs& t) {
+    if (t.mat.IsEmpty()) return;
+    for (const char* unused : {"att_ein", "qkv_ein", "gating_ein"}) {
+      if (strncmp(t.mat.Name(), unused, strlen(unused)) == 0) return;
+    }
+    t.mat.SetType(Type::kBF16);
+    t.mat.SetScale(1.0f);
+    owners.emplace_back();
+    owners.back().AllocateFor(t.mat, state.ctx.allocator, MatPadding::kPacked);
+    MatPtrT<BF16> mat_bf(t.mat);
+    if (strncmp(t.mat.Name(), "skip_scale", 10) == 0) {
+      mat_bf.Row(0)[0] = hwy::ConvertScalarTo<BF16>(0.5f);
+      return;
+    }
+    hwy::RandomState rng(++seed);
+    for (size_t r = 0; r < mat_bf.Rows(); ++r) {
+      BF16* row = mat_bf.Row(r);
+      for (size_t c = 0; c < mat_bf.Cols(); ++c) {
+        row[c] = hwy::ConvertScalarTo<BF16>(0.05f * RandomGaussian(rng));
+      }
+    }
+  });
+
+  constexpr size_t kQBatch = 3;
+  InferenceArgs inference;
+  inference.seq_len = config.max_seq_len;
+  RuntimeConfig runtime_config;
+  const std::vector<int> dummy_prompt = {1};
+
+  // Run all kQBatch queries together in one decode step (num_tokens = 1).
+  std::vector<KVCache> batched_kvs;
+  batched_kvs.reserve(kQBatch);
+  std::vector<PromptTokens> batched_prompts(kQBatch, dummy_prompt);
+  for (size_t qi = 0; qi < kQBatch; ++qi) {
+    batched_kvs.emplace_back(config, inference, runtime_config,
+                             state.ctx.allocator);
+  }
+  AllQueries batched_queries(
+      batched_prompts, hwy::Span<KVCache>(batched_kvs.data(), kQBatch));
+  QBatch batched_qbatch(/*start=*/0, /*max_size=*/kQBatch, batched_queries);
+  Activations batched_acts(runtime_config, config, kQBatch,
+                           batched_kvs[0].SeqLen(), state.ctx,
+                           state.env.row_ptrs);
+  batched_acts.SetBatchSize(kQBatch);
+  FillRandom(batched_acts.x, 701);
+  if (config.ple_dim > 0) FillRandom(batched_acts.ple_embeds, 702);
+
+  // Copy initial inputs so each single-query run sees identical rows.
+  MatStorageT<float> init_x("init_x", Extents2D(kQBatch, config.model_dim),
+                            state.ctx.allocator, MatPadding::kOdd);
+  MatStorageT<float> init_ple(
+      "init_ple", Extents2D(kQBatch, config.num_layers * config.ple_dim),
+      state.ctx.allocator, MatPadding::kOdd);
+  for (size_t qi = 0; qi < kQBatch; ++qi) {
+    memcpy(init_x.Row(qi), batched_acts.x.Row(qi),
+           config.model_dim * sizeof(float));
+    if (config.ple_dim > 0) {
+      memcpy(init_ple.Row(qi), batched_acts.ple_embeds.Row(qi),
+             config.ple_dim * sizeof(float));
+    }
+  }
+
+  TransformerLayer(/*num_tokens=*/1, /*layer_idx=*/0, *layer, batched_acts,
+                   batched_qbatch, state.env);
+
+  // Compare each batch slot against decoding that query alone.
+  for (size_t qi = 0; qi < kQBatch; ++qi) {
+    KVCache single_kv(config, inference, runtime_config, state.ctx.allocator);
+    PromptTokens single_prompt(dummy_prompt);
+    AllQueries single_queries(single_prompt, /*pos=*/0, /*prefix_end=*/0,
+                              hwy::Span<KVCache>(&single_kv, 1));
+    QBatch single_qbatch(/*start=*/0, /*max_size=*/1, single_queries);
+    Activations single_acts(runtime_config, config, /*batch_size=*/1,
+                            single_kv.SeqLen(), state.ctx, state.env.row_ptrs);
+    single_acts.SetBatchSize(1);
+    memcpy(single_acts.x.Row(0), init_x.Row(qi),
+           config.model_dim * sizeof(float));
+    if (config.ple_dim > 0) {
+      memcpy(single_acts.ple_embeds.Row(0), init_ple.Row(qi),
+             config.ple_dim * sizeof(float));
+    }
+    TransformerLayer(/*num_tokens=*/1, /*layer_idx=*/0, *layer, single_acts,
+                     single_qbatch, state.env);
+    float max_diff = 0.0f;
+    for (size_t c = 0; c < config.model_dim; ++c) {
+      max_diff = HWY_MAX(
+          max_diff,
+          hwy::ScalarAbs(batched_acts.x.Row(qi)[c] - single_acts.x.Row(0)[c]));
+    }
+    EXPECT_LE(max_diff, 1e-2f)
+        << "model=" << static_cast<int>(model) << " qi=" << qi;
+  }
+}
+
+void TestGemma4BatchedDecodeLayerMatchesSingle() {
+  TestState state;
+  CheckGemma4BatchedDecodeMatchesSingle(state, Model::GEMMA4_2B_LM);
+  CheckGemma4BatchedDecodeMatchesSingle(state, Model::GEMMA4_26B_MOE);
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
 HWY_AFTER_NAMESPACE();
@@ -637,6 +762,7 @@ namespace gcpp {
 HWY_BEFORE_TEST(AttentionTest);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestGemmaAttentionFlash);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestOutOfRangeTokenAborts);
+HWY_EXPORT_AND_TEST_P(AttentionTest, TestGemma4BatchedDecodeLayerMatchesSingle);
 HWY_AFTER_TEST();
 
 }  // namespace gcpp

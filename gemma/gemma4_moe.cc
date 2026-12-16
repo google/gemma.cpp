@@ -474,7 +474,7 @@ void Gemma4MoETransformerLayer(size_t num_tokens, size_t layer_idx,
   FFWNoVit(layer, activations, env);  // writes to activations.ffw_out
 
   // Reuse att_sums as temporary buffer for Shared MLP output
-  for (size_t r = 0; r < num_tokens; ++r) {
+  for (size_t r = 0; r < activations.x.Rows(); ++r) {
     DemoteRowToBF16(activations.ffw_out.Row(r),
                     activations.attention.att_sums.Row(r), config.model_dim);
   }
@@ -510,7 +510,7 @@ void Gemma4MoETransformerLayer(size_t num_tokens, size_t layer_idx,
         &layer.skip_scale, [](const auto* mat) -> float {
           return hwy::ConvertScalarTo<float>(mat->Row(0)[0]);
         });
-    for (size_t r = 0; r < num_tokens; ++r) {
+    for (size_t r = 0; r < activations.x.Rows(); ++r) {
       MulByConst(skip_scale_val, activations.x.Row(r), activations.x.Cols());
     }
   }
