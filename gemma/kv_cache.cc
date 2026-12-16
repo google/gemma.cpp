@@ -188,17 +188,17 @@ KVCache::KVCache(const ModelConfig& config, const InferenceArgs& inference_args,
   rounded_qkv_dim = hwy::RoundUpTo(qkv_dim, kMaxBF16PerVector);
 
   const size_t rows = CappedSeqLen(config, inference_args);
+  const size_t num_tiles = hwy::DivCeil(rows, kTileSize);
+  tiled_seq_len = num_tiles * kTileSize;
+  const size_t kv_rows =
+      hwy::RoundUpTo(tiled_seq_len.value(), kMaxBF16PerVector);
   const size_t cols = config.KVCacheCols();
   kv_cache = MatStorageT<KV_t>("kv", Extents2D(rows, cols), allocator,
                                MatPadding::kOdd);
-  k_cache = MatStorageT<KV_t>(
-      "k", Extents2D(hwy::RoundUpTo(rows, kMaxBF16PerVector), k_v_cols),
-      allocator, MatPadding::kPacked);
-  v_cache = MatStorageT<KV_t>(
-      "v", Extents2D(hwy::RoundUpTo(rows, kMaxBF16PerVector), k_v_cols),
-      allocator, MatPadding::kPacked);
-  const size_t num_tiles = hwy::DivCeil(rows, kTileSize);
-  tiled_seq_len = num_tiles * kTileSize;
+  k_cache = MatStorageT<KV_t>("k", Extents2D(kv_rows, k_v_cols), allocator,
+                              MatPadding::kPacked);
+  v_cache = MatStorageT<KV_t>("v", Extents2D(kv_rows, k_v_cols), allocator,
+                              MatPadding::kPacked);
   // Trailing segment for the MTP block (indexed as layer `num_layers`).
   if (config.num_mtp_layers > 0) {
     const size_t mtp_size = config.MTPLayerConfig().CacheLayerSize();
@@ -282,21 +282,15 @@ KVCache::KVCache(const ModelConfig& config, const InferenceArgs& inference_args,
     kv_cache =
         MatStorageT<KV_t>("kv", Extents2D(projection_rows, projection_cols),
                           allocator, MatPadding::kOdd);
-    k_cache = MatStorageT<KV_t>(
-        "k",
-        Extents2D(hwy::RoundUpTo(CappedSeqLen(config, inference_args),
-                                 kMaxBF16PerVector),
-                  k_v_cols),
-        allocator, MatPadding::kPacked);
-    v_cache = MatStorageT<KV_t>(
-        "v",
-        Extents2D(hwy::RoundUpTo(CappedSeqLen(config, inference_args),
-                                 kMaxBF16PerVector),
-                  k_v_cols),
-        allocator, MatPadding::kPacked);
     const size_t num_tiles =
         hwy::DivCeil(CappedSeqLen(config, inference_args), kTileSize);
     tiled_seq_len = num_tiles * kTileSize;
+    const size_t kv_rows =
+        hwy::RoundUpTo(tiled_seq_len.value(), kMaxBF16PerVector);
+    k_cache = MatStorageT<KV_t>("k", Extents2D(kv_rows, k_v_cols), allocator,
+                                MatPadding::kPacked);
+    v_cache = MatStorageT<KV_t>("v", Extents2D(kv_rows, k_v_cols), allocator,
+                                MatPadding::kPacked);
     // Default flash reads k_cache/v_cache, never the compact tiled buffers.
     if (kv_is_scratch) return;
     Type kv_cache_type;

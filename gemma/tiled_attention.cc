@@ -336,6 +336,11 @@ static HWY_INLINE void ComputeQKVTransposedTile(
 
   if (skip_kv) return;
 
+  for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
+    HWY_ASSERT(num_tokens <= activations.SeqLen() &&
+               qbatch.Pos(qi) <= activations.SeqLen() - num_tokens);
+  }
+
   // Compute the combined KV output from pre_att_rms_out.
   // The output shape is [num_interleaved, kv_heads * 2 * qkv_dim].
   const size_t kv_out_cols = kv_heads * 2 * qkv_dim;

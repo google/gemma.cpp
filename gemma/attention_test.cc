@@ -581,15 +581,14 @@ void TestGemmaAttentionFlash() {
   RunAttentionTest(AttentionImpl::kFlash, true);
 }
 
-void TestOutOfRangeTokenAborts() {
-  TestState state;
+ModelConfig MakeSmallConfig(size_t seq_len) {
   ModelConfig config;
   config.model = Model::GEMMA2_2B;
   config.wrapping = PromptWrapping::GEMMA_PT;
   config.weight = Type::kF32;
   config.model_dim = 64;
   config.vocab_size = 16;
-  config.max_seq_len = 16;
+  config.max_seq_len = static_cast<uint32_t>(seq_len);
   config.num_layers = 1;
   LayerConfig lc;
   lc.model_dim = config.model_dim;
@@ -598,7 +597,100 @@ void TestOutOfRangeTokenAborts() {
   lc.kv_heads = 1;
   lc.qkv_dim = 32;
   config.layer_configs = {lc};
-  config.attention_window_sizes = {16};
+  config.attention_window_sizes = {static_cast<uint32_t>(seq_len)};
+  return config;
+}
+
+void TestEndOfContextBounds() {
+  TestState state;
+  const ModelConfig config = MakeSmallConfig(/*seq_len=*/64);
+
+  WeightsPtrs weights(config);
+  LayerWeightsPtrs* layer = weights.GetLayer(0);
+  MatPtr* const mats[] = {
+      &weights.embedder_input_embedding, &weights.final_norm_scale,
+      &layer->qkv_einsum_w,              &layer->attn_vec_einsum_w,
+      &layer->gating_einsum_w,           &layer->linear_w,
+      &layer->pre_attention_norm_scale,  &layer->pre_ffw_norm_scale};
+  uint64_t seed = 201;
+  for (MatPtr* mat : mats) {
+    AllocateAndFillRandom(*mat, state.ctx.allocator, state.mat_owners, seed++);
+  }
+  layer->Fixup(config.model, state.mat_owners, state.ctx);
+
+  InferenceArgs inference_args;
+  inference_args.seq_len = 64;
+  RuntimeConfig runtime_config{
+      .max_generated_tokens = 100,
+      .prefill_tbatch_size = 16,
+      .decode_qbatch_size = 4,
+      .attention_impl = AttentionImpl::kFlash,
+      .stream_token = [](int, float) { return true; },
+  };
+  KVCache kv_cache(config, inference_args, runtime_config, state.ctx.allocator);
+  kv_cache.ZeroInit();
+  Activations activations(runtime_config, config,
+                          runtime_config.prefill_tbatch_size, kv_cache.SeqLen(),
+                          state.ctx, state.env.row_ptrs);
+  std::vector<int> prompt(20, 1);
+
+  // ASan and release asserts catch out-of-bounds tile padding at the end of
+  // the cache for both decode and unaligned continuation prefill.
+  auto run_attention = [&](size_t pos, size_t num_tokens) {
+    activations.SetBatchSize(num_tokens);
+    FillRandom(activations.attention.pre_att_rms_out, 105 + pos);
+    AllQueries queries(PromptTokens(prompt.data(), num_tokens), pos,
+                       /*prefix_end=*/0, hwy::Span<KVCache>(&kv_cache, 1));
+    QBatch qbatch(/*start=*/0, /*max_size=*/1, queries);
+    GemmaAttention(num_tokens, /*layer_idx=*/0, *layer, activations.attention,
+                   qbatch, state.env, AttentionImpl::kFlash, /*flags=*/0);
+  };
+  run_attention(kv_cache.SeqLen() - 1, /*num_tokens=*/1);
+  run_attention(/*pos=*/49, /*num_tokens=*/15);
+
+  TimingInfo timing_info;
+  auto prefill = [&](size_t pos, size_t len, hwy::Span<KVCache> caches,
+                     size_t expected_pos) {
+    AllQueries queries(PromptTokens(prompt.data(), len), pos, /*prefix_end=*/0,
+                       caches);
+    QBatch qbatch(/*start=*/0, caches.size(), queries);
+    const size_t max_gen = PrefillTBatchOrQBatch(
+        config, runtime_config, weights, activations, qbatch, state.env,
+        timing_info);
+    for (size_t qi = 0; qi < caches.size(); ++qi) {
+      EXPECT_EQ(qbatch.Pos(qi), expected_pos);
+    }
+    return max_gen;
+  };
+
+  // Continuation truncates max_gen_steps using pos + prompt.size().
+  EXPECT_EQ(prefill(/*pos=*/48, /*len=*/10, hwy::Span<KVCache>(&kv_cache, 1),
+                    /*expected_pos=*/57),
+            6u);
+
+  // Multi-query continuation (qbatch.Size() > max_prompt_size) preserves pos.
+  std::vector<KVCache> kv_caches;
+  kv_caches.reserve(3);
+  for (size_t i = 0; i < 3; ++i) {
+    kv_caches.emplace_back(config, inference_args, runtime_config,
+                           state.ctx.allocator);
+    kv_caches.back().ZeroInit();
+  }
+  EXPECT_EQ(prefill(/*pos=*/10, /*len=*/2,
+                    hwy::Span<KVCache>(kv_caches.data(), kv_caches.size()),
+                    /*expected_pos=*/11),
+            52u);
+
+#ifdef GTEST_HAS_DEATH_TEST
+  EXPECT_DEATH(prefill(/*pos=*/48, /*len=*/20,
+                       hwy::Span<KVCache>(&kv_cache, 1), /*expected_pos=*/0),
+               "exceeds seq_len");
+#endif  // GTEST_HAS_DEATH_TEST
+}
+
+void TestOutOfRangeTokenAborts() {
+  TestState state;
+  const ModelConfig config = MakeSmallConfig(/*seq_len=*/16);
 
   WeightsPtrs weights(config);
   AllocateAndFillRandom(weights.embedder_input_embedding, state.ctx.allocator,
@@ -761,6 +853,7 @@ HWY_AFTER_NAMESPACE();
 namespace gcpp {
 HWY_BEFORE_TEST(AttentionTest);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestGemmaAttentionFlash);
+HWY_EXPORT_AND_TEST_P(AttentionTest, TestEndOfContextBounds);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestOutOfRangeTokenAborts);
 HWY_EXPORT_AND_TEST_P(AttentionTest, TestGemma4BatchedDecodeLayerMatchesSingle);
 HWY_AFTER_TEST();

@@ -1571,7 +1571,9 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
                              Activations& activations, QBatch& qbatch,
                              MatMulEnv& env, TimingInfo& timing_info) {
   size_t max_prompt_size = 0;
+  size_t max_end_pos = 0;
   bool all_prefix_end_are_zero = true;
+  bool all_initial_pos_are_zero = true;
   size_t total_prefill_tokens = 0;  // only for throughput stats.
   const size_t seq_len = qbatch.KV(0).SeqLen();
   for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
@@ -1580,22 +1582,26 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
     // start with <end_of_turn>.
     HWY_ASSERT(prompt.size() != 0);
 
+    // We use a single divisor, so all sequence lengths must be the same.
+    HWY_ASSERT(qbatch.KV(qi).SeqLen() == seq_len);
+
+    const size_t start_pos = qbatch.Pos(qi);
+    if (start_pos > seq_len || prompt.size() > seq_len - start_pos) {
+      HWY_ABORT(
+          "pos = %zu + prompt_size = %zu exceeds seq_len = %zu, increase "
+          "--seq_len to at least that.",
+          start_pos, prompt.size(), seq_len);
+    }
+
     max_prompt_size = HWY_MAX(max_prompt_size, prompt.size());
+    max_end_pos = HWY_MAX(max_end_pos, start_pos + prompt.size());
 
     // Prefill stops before size - 1 because the last prompt token is the
     // first input token for generation.
     total_prefill_tokens += prompt.size() - 1;
 
     all_prefix_end_are_zero &= qbatch.PrefixEnd(qi) == 0;
-
-    // We use a single divisor, so all sequence lengths must be the same.
-    HWY_ASSERT(qbatch.KV(qi).SeqLen() == seq_len);
-  }
-  if (max_prompt_size > seq_len) {
-    HWY_ABORT(
-        "max_prompt_size = %zu, seq_len = %zu, increase --seq_len to at least "
-        "that.",
-        max_prompt_size, seq_len);
+    all_initial_pos_are_zero &= start_pos == 0;
   }
   HWY_ASSERT(activations.attention.div_seq_len.GetDivisor() == seq_len);
 
@@ -1608,10 +1614,10 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
     HWY_ASSERT(!(runtime_config.use_mtp && !weights.mtp_layers.empty()));
   }
   // Batch over the larger of prompt length, or queries. `PrefillQBatch` always
-  // stops before the last prompt token, so `prefill_last_token` requires the
-  // token-batched path.
+  // stops before the last prompt token and assumes start pos 0, so
+  // `prefill_last_token` or non-zero start pos requires the token-batched path.
   if ((qbatch.Size() > max_prompt_size) && all_prefix_end_are_zero &&
-      !runtime_config.prefill_last_token) {
+      all_initial_pos_are_zero && !runtime_config.prefill_last_token) {
     activations.SetBatchSize(qbatch.Size());  // required before PrefillQBatch
     PrefillQBatch(max_prompt_size, config, runtime_config, weights, activations,
                   qbatch, env, non_eos);
@@ -1625,10 +1631,11 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
   // queries_pos have been incremented by Prefill.
 
   size_t max_gen_steps = runtime_config.max_generated_tokens;
-  if (max_prompt_size + max_gen_steps > seq_len) {
+  const size_t remaining = seq_len - max_end_pos;
+  if (max_gen_steps > remaining) {
     HWY_WARN("prefill %zu + max_gen_steps %zu > seq_len %zu, truncating.",
-             max_prompt_size, max_gen_steps, seq_len);
-    max_gen_steps = seq_len - max_prompt_size;
+             max_end_pos, max_gen_steps, seq_len);
+    max_gen_steps = remaining;
   }
 
   return max_gen_steps;

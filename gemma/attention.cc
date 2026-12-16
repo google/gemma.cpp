@@ -209,6 +209,9 @@ static HWY_INLINE void ComputeQKV(size_t num_tokens, const size_t layer_idx,
   // Each query reuses one layer of BF16 projections for the current batch.
   // Grow for callers that override the configured prefill batch size.
   for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
+    const size_t start_pos = qbatch.Pos(qi);
+    HWY_ASSERT(num_tokens <= activations.SeqLen() &&
+               start_pos <= activations.SeqLen() - num_tokens);
     KVCachePtr& kv = qbatch.KV(qi);
     kv.cache->EnsureProjectionRows(num_tokens, layer.qkv_einsum_w2.Rows());
     kv.kv_cache = kv.cache->kv_cache;
@@ -234,16 +237,21 @@ static HWY_INLINE void ComputeQKV(size_t num_tokens, const size_t layer_idx,
              /*add=*/nullptr, env, kv_rows);
 
   const size_t kFloatsPerVector = hn::Lanes(hn::ScalableTag<float>());
+  const size_t kTileTokens = 2 * kFloatsPerVector;
+  size_t max_padded_tokens = num_tokens;
   for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
     MaybeReshapeCache(qbatch.KV(qi).cache->KOrVDefaultCols(), kFloatsPerVector,
                       qbatch.KV(qi).k_cache);
     MaybeReshapeCache(qbatch.KV(qi).cache->KOrVDefaultCols(), kFloatsPerVector,
                       qbatch.KV(qi).v_cache);
+    const size_t end_pos = qbatch.Pos(qi) + num_tokens;
+    const size_t padded_end = hwy::RoundUpTo(end_pos, kTileTokens);
+    HWY_ASSERT(padded_end / kTileTokens <= qbatch.KV(qi).k_cache.Rows());
+    HWY_ASSERT(padded_end / kTileTokens <= qbatch.KV(qi).v_cache.Rows());
+    max_padded_tokens = HWY_MAX(max_padded_tokens, padded_end - qbatch.Pos(qi));
   }
-  const size_t kRoundedTokens =
-      hwy::RoundUpTo(num_tokens, 2 * kFloatsPerVector);
   const size_t kRoundedNumInterleaved =
-      kRoundedTokens * div_qbatch.GetDivisor();
+      max_padded_tokens * div_qbatch.GetDivisor();
 
   // Apply positional encodings for K.
   // Note that 2D parallelism is not worth the fork/join overhead because the
@@ -257,7 +265,11 @@ static HWY_INLINE void ComputeQKV(size_t num_tokens, const size_t layer_idx,
         const size_t qi = div_qbatch.Remainder(interleaved_idx);
         const size_t token_idx = div_qbatch.Divide(interleaved_idx);
         const size_t cache_pos = qbatch.Pos(qi) + token_idx;
-        if (token_idx >= kRoundedTokens) {
+        // Pad only to the end of the tile containing the last written token so
+        // padding never crosses into the next tile or past the cache rows.
+        const size_t padded_end =
+            hwy::RoundUpTo(qbatch.Pos(qi) + num_tokens, kTileTokens);
+        if (cache_pos >= padded_end) {
           return;
         }
         // The innermost dimension of v is 2NF values from qkv_dim because they
@@ -265,12 +277,12 @@ static HWY_INLINE void ComputeQKV(size_t num_tokens, const size_t layer_idx,
         // cached attention output in 2 NF-sized registers.
         auto& k_cache = qbatch.KV(qi).k_cache;
         KV_t* HWY_RESTRICT k =
-            k_cache.Row(cache_pos / (2 * kFloatsPerVector)) +
+            k_cache.Row(cache_pos / kTileTokens) +
             qbatch.KV(qi).cache->KOffset(kv_layer_idx, head, kFloatsPerVector,
                                          cache_pos);
         auto& v_cache = qbatch.KV(qi).v_cache;
         KV_t* HWY_RESTRICT v =
-            v_cache.Row(cache_pos / (2 * kFloatsPerVector)) +
+            v_cache.Row(cache_pos / kTileTokens) +
             qbatch.KV(qi).cache->VOffset(kv_layer_idx, head, kFloatsPerVector,
                                          cache_pos);
         if (token_idx >= num_tokens) {
