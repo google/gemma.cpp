@@ -95,8 +95,9 @@ struct KVCache {
     size_t start_len = source_ptr.Rows() - start_tile_mod_window;
     MatPtr start_ptr("kv_start", source_ptr.GetType(),
                      Extents2D(start_len, source_ptr.Cols()));
+    start_ptr.SetLayout(source_ptr.GetLayout());
     start_ptr.SetPtr(source_ptr.RowBytes(start_tile_mod_window),
-                     source_ptr.Cols());
+                     source_ptr.Stride());
     return {start_ptr, source_ptr};
   }
 
