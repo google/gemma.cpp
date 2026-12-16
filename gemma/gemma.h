@@ -16,8 +16,10 @@
 #ifndef THIRD_PARTY_GEMMA_CPP_GEMMA_GEMMA_H_
 #define THIRD_PARTY_GEMMA_CPP_GEMMA_GEMMA_H_
 
+#include <stdint.h>
 #include <stdio.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -272,6 +274,9 @@ class Gemma {
   GemmaChatTemplate chat_template_;
   InferenceArgs inference_;
   AesCtrEngine aes_ctr_engine_;
+  // Monotonic per-query stream offset so repeated Generate/GenerateBatch calls
+  // draw independent RNG streams unless `inference_.deterministic` is true.
+  mutable std::atomic<uint64_t> next_rng_stream_{0};
 };
 
 }  // namespace gcpp

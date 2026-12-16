@@ -18,6 +18,7 @@
 
 #include "gemma/gemma.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -265,7 +266,8 @@ static void StreamAndUpdateEOS(size_t qi, size_t pos, int token, float prob,
 
 static HWY_INLINE SampleFunc
 ChooseSampleFunc(const RuntimeConfig& runtime_config,
-                 const AesCtrEngine& engine, ThreadingContext& ctx);
+                 const AesCtrEngine& engine, uint64_t rng_stream_base,
+                 ThreadingContext& ctx);
 
 static void ValidateT5GemmaFreshGeneration(size_t pos, size_t prefix_end) {
   if (pos != 0 || prefix_end != 0) {
@@ -950,7 +952,8 @@ static void T5GemmaSampleAndStream(
           tp.token = greedy_tokens[qi];
           tp.prob = 1.0f;
         } else {
-          tp = sample_token(qi, pos, activations.logits.RowSpan(qi), worker);
+          tp = sample_token(qbatch.QueryIdx(qi), pos,
+                            activations.logits.RowSpan(qi), worker);
         }
         activations.sampled.Row(qi)[0] = static_cast<uint32_t>(pos);
         activations.sampled.Row(qi)[1] = static_cast<uint32_t>(tp.token);
@@ -970,6 +973,7 @@ static void T5GemmaSampleAndStream(
 static void T5GemmaGenerateT(const ModelConfig& config,
                              const RuntimeConfig& runtime_config,
                              const AesCtrEngine& engine,
+                             uint64_t rng_stream_base,
                              const WeightsPtrs& weights,
                              Activations& activations, QBatch& qbatch,
                              MatMulEnv& env, TimingInfo& timing_info) {
@@ -980,7 +984,7 @@ static void T5GemmaGenerateT(const ModelConfig& config,
   }
 
   const SampleFunc sample_token =
-      ChooseSampleFunc(runtime_config, engine, env.ctx);
+      ChooseSampleFunc(runtime_config, engine, rng_stream_base, env.ctx);
   const size_t max_gen_steps =
       HWY_MIN(runtime_config.max_generated_tokens, qbatch.KV(0).SeqLen());
   const LayerConfig& layer_config = config.decoder_layer_configs[0];
@@ -1510,8 +1514,8 @@ static void SampleAndStream(const ModelConfig& config,
         // `StreamToken`, as expected by the caller.
         const size_t pos = qbatch.Pos(qi) + 1;
 
-        const TokenAndProb tp =
-            sample_token(qi, pos, activations.logits.RowSpan(qi), worker);
+        const TokenAndProb tp = sample_token(
+            qbatch.QueryIdx(qi), pos, activations.logits.RowSpan(qi), worker);
         // `sampled` is padded, which prevents false sharing.
         activations.sampled.Row(qi)[0] = static_cast<uint32_t>(pos);
         activations.sampled.Row(qi)[1] = static_cast<uint32_t>(tp.token);
@@ -1531,25 +1535,29 @@ static void SampleAndStream(const ModelConfig& config,
 
 static HWY_INLINE SampleFunc
 ChooseSampleFunc(const RuntimeConfig& runtime_config,
-                 const AesCtrEngine& engine, ThreadingContext& ctx) {
+                 const AesCtrEngine& engine, uint64_t rng_stream_base,
+                 ThreadingContext& ctx) {
   // If user provided a sample_func, use it.
   if (runtime_config.sample_func) return runtime_config.sample_func;
 
   // Fast path for top-1 with no accept_token.
   if (runtime_config.top_k == 1 && !runtime_config.accept_token) {
-    return [&](size_t qi, size_t pos, Logits logits, size_t worker)
-               HWY_ATTR -> TokenAndProb {
-                 GCPP_ZONE(ctx, worker, Zones::kGenSampleTop1);
-                 return Top1OfSoftmax(logits);
-               };
+    return [&ctx](size_t /*qi*/, size_t /*pos*/, Logits logits,
+                  size_t worker) HWY_ATTR -> TokenAndProb {
+      GCPP_ZONE(ctx, worker, Zones::kGenSampleTop1);
+      return Top1OfSoftmax(logits);
+    };
   }
 
   // General case: Softmax with top-k sampling.
-  return [&](size_t qi, size_t pos, Logits logits,
+  return [&runtime_config, &engine, &ctx, rng_stream_base](
+             size_t qi, size_t pos, Logits logits,
              size_t worker) HWY_ATTR -> TokenAndProb {
     GCPP_ZONE(ctx, worker, Zones::kGenSampleTopK);
-    // We want a different sequence for each batch element and position.
-    const uint64_t stream = (static_cast<uint64_t>(qi) << 32) | pos;
+    // We want a different sequence for each call, query, and position.
+    const uint64_t stream =
+        ((rng_stream_base + static_cast<uint64_t>(qi)) << 32) |
+        static_cast<uint32_t>(pos);
     RngStream gen(engine, stream);
     return FusedSoftmaxAndSampleTopK(logits, runtime_config.top_k, gen,
                                      runtime_config.temperature,
@@ -1664,9 +1672,9 @@ void SetWeightStats(const LayerWeightsPtrs& layer, Activations& a,
 // Decode: generates one continuation token for each query in `qbatch`.
 static void GenerateT(const ModelConfig& config,
                       const RuntimeConfig& runtime_config,
-                      const AesCtrEngine& engine, const WeightsPtrs& weights,
-                      Activations& activations, QBatch& qbatch, MatMulEnv& env,
-                      TimingInfo& timing_info) {
+                      const AesCtrEngine& engine, uint64_t rng_stream_base,
+                      const WeightsPtrs& weights, Activations& activations,
+                      QBatch& qbatch, MatMulEnv& env, TimingInfo& timing_info) {
   for (const LayerWeightsPtrs& layer : weights.c_layers) {
     SetWeightStats(layer, activations, env.ctx);
   }
@@ -1702,7 +1710,7 @@ static void GenerateT(const ModelConfig& config,
   }
 
   const SampleFunc sample_token =
-      ChooseSampleFunc(runtime_config, engine, env.ctx);
+      ChooseSampleFunc(runtime_config, engine, rng_stream_base, env.ctx);
 
   MaybePrint(2, timing_info.verbosity, "\n[ BEGIN PHASE: generate ]\n");
 
@@ -1718,9 +1726,9 @@ static void GenerateT(const ModelConfig& config,
 // Same as GenerateT, but uses ContinuousQBatch.
 static void GenerateTWithContinuousBatching(
     const ModelConfig& config, const RuntimeConfig& runtime_config,
-    const AesCtrEngine& engine, const WeightsPtrs& weights,
-    Activations& activations, AllQueries& all_queries, MatMulEnv& env,
-    TimingInfo& timing_info) {
+    const AesCtrEngine& engine, uint64_t rng_stream_base,
+    const WeightsPtrs& weights, Activations& activations,
+    AllQueries& all_queries, MatMulEnv& env, TimingInfo& timing_info) {
   const size_t qbatch_size = runtime_config.decode_qbatch_size;
 
   QBatch qbatch(0, qbatch_size, all_queries);
@@ -1728,7 +1736,7 @@ static void GenerateTWithContinuousBatching(
 
   hwy::BitSet4096<> non_eos;
   const SampleFunc sample_token =
-      ChooseSampleFunc(runtime_config, engine, env.ctx);
+      ChooseSampleFunc(runtime_config, engine, rng_stream_base, env.ctx);
   // Remaining generation steps per active slot in `qbatch`.
   std::vector<size_t> remaining_tokens(qbatch.Size(), 0);
 
@@ -1787,9 +1795,9 @@ static void GenerateTWithContinuousBatching(
 void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
                      const ModelConfig& config,
                      const RuntimeConfig& runtime_config,
-                     const AesCtrEngine& engine, const WeightsPtrs& weights,
-                     KVCache& kv_cache, MatMulEnv& env,
-                     TimingInfo& timing_info) {
+                     const AesCtrEngine& engine, uint64_t rng_stream_base,
+                     const WeightsPtrs& weights, KVCache& kv_cache,
+                     MatMulEnv& env, TimingInfo& timing_info) {
   if (config.is_encoder_decoder) {
     ValidateT5GemmaFreshGeneration(pos, prefix_end);
     std::vector<T5GemmaEncoderCache> encoder_caches;
@@ -1803,8 +1811,8 @@ void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
     T5GemmaEncodeAllQueries(config, weights, all_queries, activations, env);
     timing_info.NotifyPrefill(T5GemmaPromptTokenCount(all_queries));
     QBatch qbatch(/*start=*/0, /*max_size=*/1, all_queries);
-    T5GemmaGenerateT(config, runtime_config, engine, weights, activations,
-                     qbatch, env, timing_info);
+    T5GemmaGenerateT(config, runtime_config, engine, rng_stream_base, weights,
+                     activations, qbatch, env, timing_info);
     return;
   }
   Activations activations(runtime_config, config,
@@ -1814,17 +1822,17 @@ void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
   AllQueries all_queries(prompt, pos, prefix_end,
                          hwy::Span<KVCache>(&kv_cache, 1));
   QBatch qbatch(/*start=*/0, /*max_size=*/1, all_queries);
-  GenerateT(config, runtime_config, engine, weights, activations, qbatch, env,
-            timing_info);
+  GenerateT(config, runtime_config, engine, rng_stream_base, weights,
+            activations, qbatch, env, timing_info);
 }
 
 // Splits the input into batches of at most `runtime_config.decode_qbatch_size`
 // queries, and calls `GenerateT` on each batch.
 void GenerateBatchT(const ModelConfig& config,
                     const RuntimeConfig& runtime_config,
-                    const AesCtrEngine& engine, const WeightsPtrs& weights,
-                    AllQueries& all_queries, MatMulEnv& env,
-                    TimingInfo& timing_info) {
+                    const AesCtrEngine& engine, uint64_t rng_stream_base,
+                    const WeightsPtrs& weights, AllQueries& all_queries,
+                    MatMulEnv& env, TimingInfo& timing_info) {
   if (config.is_encoder_decoder) {
     std::vector<T5GemmaEncoderCache> encoder_caches;
     AttachT5GemmaEncoderCaches(config, all_queries, encoder_caches,
@@ -1838,8 +1846,8 @@ void GenerateBatchT(const ModelConfig& config,
     T5GemmaEncodeAllQueries(config, weights, all_queries, activations, env);
     timing_info.NotifyPrefill(T5GemmaPromptTokenCount(all_queries));
     QBatch qbatch(/*start=*/0, runtime_config.decode_qbatch_size, all_queries);
-    T5GemmaGenerateT(config, runtime_config, engine, weights, activations,
-                     qbatch, env, timing_info);
+    T5GemmaGenerateT(config, runtime_config, engine, rng_stream_base, weights,
+                     activations, qbatch, env, timing_info);
     return;
   }
   const size_t max_batch_size = HWY_MAX(runtime_config.decode_qbatch_size,
@@ -1849,15 +1857,16 @@ void GenerateBatchT(const ModelConfig& config,
                           env.row_ptrs);
 
   if (runtime_config.use_continuous_batching) {
-    GenerateTWithContinuousBatching(config, runtime_config, engine, weights,
-                                    activations, all_queries, env, timing_info);
+    GenerateTWithContinuousBatching(config, runtime_config, engine,
+                                    rng_stream_base, weights, activations,
+                                    all_queries, env, timing_info);
   } else {
     for (size_t start = 0; start < all_queries.NumQueries();
          start += runtime_config.decode_qbatch_size) {
       QBatch qbatch(start, runtime_config.decode_qbatch_size, all_queries);
       // Generate a batch of one token for each of `qbatch.Size()` queries.
-      GenerateT(config, runtime_config, engine, weights, activations, qbatch,
-                env, timing_info);
+      GenerateT(config, runtime_config, engine, rng_stream_base, weights,
+                activations, qbatch, env, timing_info);
     }
   }
 }
@@ -2247,9 +2256,13 @@ void Gemma::Generate(const RuntimeConfig& runtime_config,
                      TimingInfo& timing_info) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
+  const uint64_t rng_stream_base =
+      inference_.deterministic
+          ? 0
+          : next_rng_stream_.fetch_add(1, std::memory_order_relaxed);
   HWY_DYNAMIC_DISPATCH(GenerateSingleT)(
       prompt, pos, prefix_end, model_.Config(), runtime_config, aes_ctr_engine_,
-      weights_, kv_cache, env, timing_info);
+      rng_stream_base, weights_, kv_cache, env, timing_info);
 
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }
@@ -2259,9 +2272,14 @@ void Gemma::GenerateBatch(const RuntimeConfig& runtime_config,
                           TimingInfo& timing_info) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
-  HWY_DYNAMIC_DISPATCH(GenerateBatchT)(model_.Config(), runtime_config,
-                                       aes_ctr_engine_, weights_, all_queries,
-                                       env, timing_info);
+  const uint64_t rng_stream_base =
+      inference_.deterministic
+          ? 0
+          : next_rng_stream_.fetch_add(all_queries.NumQueries(),
+                                       std::memory_order_relaxed);
+  HWY_DYNAMIC_DISPATCH(GenerateBatchT)(
+      model_.Config(), runtime_config, aes_ctr_engine_, rng_stream_base,
+      weights_, all_queries, env, timing_info);
 
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }

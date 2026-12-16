@@ -63,9 +63,9 @@ namespace HWY_NAMESPACE {
 void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
                      const ModelConfig& config,
                      const RuntimeConfig& runtime_config,
-                     const AesCtrEngine& engine, const WeightsPtrs& weights,
-                     KVCache& kv_cache, MatMulEnv& env,
-                     TimingInfo& timing_info);
+                     const AesCtrEngine& engine, uint64_t rng_stream_base,
+                     const WeightsPtrs& weights, KVCache& kv_cache,
+                     MatMulEnv& env, TimingInfo& timing_info);
 
 static void FillRandom(MatPtrT<float>& mat, uint64_t seed, float scale) {
   hwy::RandomState rng(seed);
@@ -307,7 +307,8 @@ static std::vector<int> GreedyGenerate(const ModelConfig& config,
   TimingInfo timing_info = {.verbosity = 0};
   const PromptTokens prompt(prompt_vec);
   GenerateSingleT(prompt, /*pos=*/0, /*prefix_end=*/0, config, runtime_config,
-                  engine, weights, kv_cache, env, timing_info);
+                  engine, /*rng_stream_base=*/0, weights, kv_cache, env,
+                  timing_info);
   return generated;
 }
 

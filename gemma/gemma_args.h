@@ -103,8 +103,9 @@ using BatchStreamFunc = std::function<bool(size_t, size_t, int, float)>;
 // tokens you don't want to generate and true for tokens you want to generate.
 using AcceptFunc = std::function<bool(int, float)>;
 // If not empty, SampleFunc is called concurrently from worker thread(s) with
-// query_idx, pos, logits for the next token (which it may modify/overwrite),
-// and worker. It returns the next generated token and its probability.
+// query_idx (absolute index in AllQueries, not decode-batch-relative), pos,
+// logits for the next token (which it may modify/overwrite), and worker. It
+// returns the next generated token and its probability.
 using SampleFunc = std::function<TokenAndProb(size_t, size_t, Logits, size_t)>;
 // If not empty, LayersOutputFunc is called for layer outputs, specified with:
 // - index of query within containing batch (if any); zero otherwise.
