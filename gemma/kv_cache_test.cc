@@ -159,6 +159,12 @@ TEST(KVCacheTest, CopyTiledCache) {
     runtime_config.attention_impl = static_cast<AttentionImpl>(i);
     if (!IsTiledAttention(runtime_config.attention_impl)) continue;
     KVCache cache(model_config, inference_args, runtime_config, ctx.allocator);
+    EXPECT_FALSE(cache.kv_cache.HasPtr());
+    EXPECT_FALSE(cache.k_cache.HasPtr());
+    EXPECT_FALSE(cache.v_cache.HasPtr());
+    EXPECT_FALSE(cache.ToPtr().IsEmpty());
+    EXPECT_EQ(cache.SeqLen(), 1024u);
+    EXPECT_EQ(cache.ToPtr().SeqLen(), 1024u);
     // Mark a tile of the second head of each layer.
     for (int layer = 0; layer < 2; ++layer) {
       MatPtr tiles = cache.GetPointers(layer, 1, 0, layer == 1).back();
@@ -166,6 +172,11 @@ TEST(KVCacheTest, CopyTiledCache) {
     }
 
     KVCache copy = cache.Copy();
+    EXPECT_FALSE(copy.kv_cache.HasPtr());
+    EXPECT_FALSE(copy.k_cache.HasPtr());
+    EXPECT_FALSE(copy.v_cache.HasPtr());
+    EXPECT_FALSE(copy.ToPtr().IsEmpty());
+    EXPECT_EQ(copy.SeqLen(), 1024u);
     for (int layer = 0; layer < 2; ++layer) {
       const MatPtr from = cache.GetPointers(layer, 1, 0, layer == 1).back();
       const MatPtr to = copy.GetPointers(layer, 1, 0, layer == 1).back();
