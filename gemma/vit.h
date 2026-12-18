@@ -36,9 +36,11 @@ namespace gcpp {
                   ImageTokens& image_tokens, Activations& activations,         \
                   MatMulEnv& env);                                             \
                                                                                \
-  void PrefillVitGemma4(const ModelConfig& model_config, const WeightsPtrs& weights, \
-                        const RuntimeConfig& runtime_config, const Image& image,     \
-                        ImageTokens& image_tokens, MatMulEnv& env);            \
+  void PrefillVitGemma4(const ModelConfig& model_config,                       \
+                        const WeightsPtrs& weights,                            \
+                        const RuntimeConfig& runtime_config,                   \
+                        const Image& image, ImageTokens& image_tokens,         \
+                        MatMulEnv& env, VitWorkspace* workspace);              \
   /* NOLINTNEXTLINE(google-readability-namespace-comments) */                  \
   }  // namespace NAMESPACE
 

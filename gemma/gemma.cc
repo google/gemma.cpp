@@ -1904,7 +1904,7 @@ void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
-                          TimingInfo& timing_info) {
+                          TimingInfo& timing_info, VitWorkspace* workspace) {
   MaybePrint(2, timing_info.verbosity, "\n[ BEGIN PHASE: image_token_gen ]\n");
   timing_info.NotifyImageTokenStart();
 
@@ -1917,7 +1917,7 @@ void GenerateImageTokensT(const ModelConfig& config,
     // Weights are for the full VLM model, not just the ViT part.
     if (config.HasGemma4Vit()) {
       PrefillVitGemma4(config, weights, runtime_config, image, image_tokens,
-                       env);
+                       env, workspace);
       const size_t pool_dim = config.vit_config.pool_dim;
       timing_tokens = image_tokens.Rows() * pool_dim * pool_dim;
     } else {
@@ -2316,12 +2316,14 @@ void Gemma::GenerateBatch(const RuntimeConfig& runtime_config,
 void Gemma::GenerateImageTokens(const RuntimeConfig& runtime_config,
                                 size_t seq_len, const Image& image,
                                 ImageTokens& image_tokens, MatMulEnv& env,
-                                TimingInfo& timing_info) const {
+                                TimingInfo& timing_info,
+                                VitWorkspace* workspace) const {
   env.ctx.pools.MaybeStartSpinning(runtime_config.use_spinning);
 
   HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(model_.Config(), runtime_config,
                                              seq_len, weights_, image,
-                                             image_tokens, env, timing_info);
+                                             image_tokens, env, timing_info,
+                                             workspace);
 
   env.ctx.pools.MaybeStopSpinning(runtime_config.use_spinning);
 }

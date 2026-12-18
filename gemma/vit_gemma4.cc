@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <memory>
 #include <vector>
 
 #include "compression/types.h"  // GEMMA_DISABLED_TARGETS
@@ -567,7 +568,8 @@ void VitGemma4TransformerLayer(size_t num_real_patches, const size_t layer_idx,
 void PrefillVitGemma4(const ModelConfig& model_config,
                       const WeightsPtrs& weights,
                       const RuntimeConfig& runtime_config, const Image& image,
-                      ImageTokens& image_tokens, MatMulEnv& env) {
+                      ImageTokens& image_tokens, MatMulEnv& env,
+                      VitWorkspace* workspace) {
   PROFILER_ZONE("Gen.PrefillVitGemma4");
   AssertValidImage(model_config, image);
   const size_t vit_model_dim = model_config.vit_config.model_dim;  // 768
@@ -600,14 +602,35 @@ void PrefillVitGemma4(const ModelConfig& model_config,
   resized_image.ResizeBicubic(target_width, target_height);
 
   // Size activations to num_real_patches to avoid padded compute.
+  VitWorkspace local_ws;
+  VitWorkspace& ws = workspace ? *workspace : local_ws;
   const ModelConfig vit_config = GetVitConfig(model_config);
-  std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> vit_row_ptrs;
-  Activations activations(runtime_config, vit_config, num_real_patches,
-                          num_real_patches, env.ctx, vit_row_ptrs);
-  const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
-  activations.attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
-  activations.attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
-  activations.attention.vit_kv_reshaped = true;
+  const size_t max_workers = env.ctx.pools.MaxWorkers();
+  if (!ws.activations || !ws.vit_config || ws.num_patches < num_real_patches ||
+      ws.attention_impl != runtime_config.attention_impl ||
+      ws.max_workers < max_workers ||
+      !ws.vit_config->TestEqual(vit_config, /*print=*/false)) {
+    ws.activations.reset();
+    ws.row_ptrs.clear();
+    ws.num_patches = 0;
+    ws.max_workers = 0;
+    ws.attention_impl = AttentionImpl::kSentinel;
+    ws.vit_config = std::make_unique<ModelConfig>(vit_config);
+    ws.activations = std::make_unique<Activations>(
+        runtime_config, *ws.vit_config, num_real_patches, num_real_patches,
+        env.ctx, ws.row_ptrs);
+    const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
+    ws.activations->attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
+    ws.activations->attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
+    ws.activations->attention.vit_kv_reshaped = true;
+    ws.num_patches = num_real_patches;
+    ws.max_workers = max_workers;
+    ws.attention_impl = runtime_config.attention_impl;
+  }
+  Activations& activations = *ws.activations;
+  activations.SetBatchSize(num_real_patches);
+  activations.attention.div_seq_len =
+      hwy::Divisor(static_cast<uint32_t>(num_real_patches));
 
   // 2. Embed patches & add position embeddings
   EmbedImagePatchesGemma4(resized_image, model_config, weights, activations,
