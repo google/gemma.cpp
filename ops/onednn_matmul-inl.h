@@ -18,6 +18,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <unordered_map>
 
@@ -129,6 +130,12 @@ static HWY_NOINLINE bool DoMatMul_OneDnn(const MatPtrT<TA>& A,
     attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
     const dnnl::matmul::primitive_desc pd(engine, src_md, wei_any, bias_md,
                                           dst_md, attr);
+    // Avoid oneDNN's scalar reference fallback ("ref:any") on CPUs without
+    // BF16 matmul JIT support; let the caller fall back to the Highway path.
+    const char* impl = pd.impl_info_str();
+    if (impl != nullptr && strncmp(impl, "ref:", 4) == 0) {
+      return false;
+    }
     const dnnl::memory::desc weights_md = pd.weights_desc();
     dnnl::matmul prim(pd);
 
