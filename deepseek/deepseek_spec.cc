@@ -126,10 +126,17 @@ void GenerateDSparkV4(const ModelConfig& config,
       drafts[j] = 0;
       confidences[j] = 1.0f;
     }
-    actual_drafts = DeepSeekDSparkStep(
-        max_drafts, &pending, drafts, confidences,
-        runtime_config.mtp_confidence_threshold, weights, activations,
-        qbatch, env);
+    // Verifying writes a KV cache row for each draft, and emits at most one
+    // more token than there are drafts. Do not draft tokens that could not be
+    // emitted because their rows may be past the end of the cache.
+    HWY_DASSERT(gen < max_gen_steps);
+    const size_t num_drafts = HWY_MIN(max_drafts, max_gen_steps - gen - 1);
+    actual_drafts = 0;
+    if (num_drafts == 0) return;
+    actual_drafts =
+        DeepSeekDSparkStep(num_drafts, &pending, drafts, confidences,
+                           runtime_config.mtp_confidence_threshold, weights,
+                           activations, qbatch, env);
 
     for (size_t i = 0; i < actual_drafts; ++i) {
       MaybePrint(2, runtime_config.verbosity,

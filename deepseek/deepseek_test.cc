@@ -286,9 +286,12 @@ static std::vector<int> GreedyGenerate(const ModelConfig& config,
                                        const WeightsPtrs& weights,
                                        const std::vector<int>& prompt_vec,
                                        size_t max_tokens, bool use_mtp,
-                                       ThreadingContext& ctx, MatMulEnv& env) {
+                                       ThreadingContext& ctx, MatMulEnv& env,
+                                       size_t seq_len = 8192) {
   InferenceArgs inference_args;
+  inference_args.seq_len = seq_len;
   KVCache kv_cache(config, inference_args, ctx.allocator);
+  EXPECT_GE(kv_cache.kv_cache.Rows(), kv_cache.SeqLen());
   std::vector<int> generated;
   const size_t prompt_size = prompt_vec.size();
   size_t seen = 0;
@@ -570,18 +573,19 @@ void TestDeepSeekVerifyStepState() {
   EXPECT_EQ(kv_mismatches, size_t{0});
 }
 
-void TestDeepSeekDSpark() {
-  ThreadingContext ctx({});
-  MatMulEnv env(ctx);
-  std::vector<MatOwner> mat_owners;
-
+static ModelConfig TinyDSparkConfig() {
   ModelConfig config = TinyDeepSeekConfig();
   config.num_mtp_layers = 3;
   config.eos_id = static_cast<int>(config.vocab_size);
   config.secondary_eos_id = static_cast<int>(config.vocab_size);
+  return config;
+}
 
-  WeightsPtrs weights(config);
-  ASSERT_EQ(weights.mtp_layers.size(), size_t{3});
+// Initializes weights such that drafts are often accepted.
+static void InitDSparkWeights(const ModelConfig& config, ThreadingContext& ctx,
+                              WeightsPtrs& weights,
+                              std::vector<MatOwner>& mat_owners) {
+  HWY_ASSERT(weights.mtp_layers.size() == size_t{3});
   uint64_t seed = 200;
   weights.ForEachTensor(nullptr, nullptr, [&](const TensorArgs& t) HWY_ATTR {
     const char* name = t.mat.Name();
@@ -641,6 +645,16 @@ void TestDeepSeekDSpark() {
   SetF32(weights.mtp_conf_proj, [](size_t, size_t c) HWY_ATTR {
     return (c == 0) ? 2.5f : 0.01f;
   });
+}
+
+void TestDeepSeekDSpark() {
+  ThreadingContext ctx({});
+  MatMulEnv env(ctx);
+  std::vector<MatOwner> mat_owners;
+
+  const ModelConfig config = TinyDSparkConfig();
+  WeightsPtrs weights(config);
+  InitDSparkWeights(config, ctx, weights, mat_owners);
 
   std::vector<int> prompt_vec(12);
   std::iota(prompt_vec.begin(), prompt_vec.end(), 2);
@@ -675,6 +689,33 @@ void TestDeepSeekDSpark() {
   }
 }
 
+// Generating up to the end of the KV cache must not write beyond it, neither
+// for drafts nor if `seq_len` is not a multiple of the tile size. The former is
+// only detected in debug or sanitizer builds.
+void TestDeepSeekDSparkSeqLen() {
+  ThreadingContext ctx({});
+  MatMulEnv env(ctx);
+  std::vector<MatOwner> mat_owners;
+
+  const ModelConfig config = TinyDSparkConfig();
+  WeightsPtrs weights(config);
+  InitDSparkWeights(config, ctx, weights, mat_owners);
+
+  std::vector<int> prompt_vec(12);
+  std::iota(prompt_vec.begin(), prompt_vec.end(), 2);
+
+  for (size_t seq_len : {size_t{128}, size_t{100}, size_t{64}}) {
+    for (bool use_mtp : {false, true}) {
+      const std::vector<int> generated =
+          GreedyGenerate(config, weights, prompt_vec, /*max_tokens=*/1000,
+                         use_mtp, ctx, env, seq_len);
+      EXPECT_EQ(generated.size(),
+                hwy::RoundUpTo(seq_len, KVCache::kTileSize) - prompt_vec.size())
+          << "seq_len " << seq_len << " use_mtp " << use_mtp;
+    }
+  }
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
 HWY_AFTER_NAMESPACE();
@@ -687,6 +728,7 @@ HWY_EXPORT_AND_TEST_P(DeepSeekTest, TestDeepSeekTiny);
 HWY_EXPORT_AND_TEST_P(DeepSeekTest, TestDeepSeekVerifyStepState);
 HWY_EXPORT_AND_TEST_P(DeepSeekTest, TestDeepSeekMTPEquivalence);
 HWY_EXPORT_AND_TEST_P(DeepSeekTest, TestDeepSeekDSpark);
+HWY_EXPORT_AND_TEST_P(DeepSeekTest, TestDeepSeekDSparkSeqLen);
 HWY_AFTER_TEST();
 
 }  // namespace gcpp
