@@ -47,7 +47,7 @@ void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
-                          TimingInfo& timing_info);
+                          TimingInfo& timing_info, VitWorkspace* workspace);
 void ComputeEmbeddingT(const RuntimeConfig& runtime_config_in,
                        const PromptTokens& prompt, const ModelConfig& config,
                        const InferenceArgs& inference,
@@ -364,7 +364,7 @@ TEST(EmbeddingGemma2Test, VisionEmbedding) {
     RuntimeConfig runtime_config;
     HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
         model.config, runtime_config, /*seq_len=*/64, *model.weights, image,
-        image_tokens, env, timing_info);
+        image_tokens, env, timing_info, /*workspace=*/nullptr);
     EXPECT_EQ(image_tokens.Rows(), 4u);
 
     std::vector<int> prompt_vec = {BOS_ID, -2, -2, -2, -2, 10, 20, 1};
@@ -436,7 +436,7 @@ TEST(EmbeddingGemma2Test, VisionEmbeddingCornerCaseSizes) {
     RuntimeConfig runtime_config;
     HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
         model.config, runtime_config, /*seq_len=*/64, *model.weights, image,
-        image_tokens, env, timing_info);
+        image_tokens, env, timing_info, /*workspace=*/nullptr);
     ASSERT_GT(image_tokens.Rows(), 0u) << tc.width << "x" << tc.height;
     ASSERT_LE(image_tokens.Rows(), max_soft_tokens)
         << tc.width << "x" << tc.height;

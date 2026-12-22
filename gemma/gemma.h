@@ -188,6 +188,54 @@ struct EmbeddingsWorkspace {
   std::unique_ptr<Activations> activations;
 };
 
+// Buffers for `Gemma::GenerateImageTokens`, reused by subsequent calls that
+// fit within their capacity for the same model config. Use one per concurrent
+// caller.
+// (-- LINT.IfChange(vit_workspace) --)
+struct VitWorkspace {
+  struct State {
+    size_t num_patches = 0;
+    size_t max_workers = 0;
+    size_t patch_area = 0;
+    bool is_gemma4_vit = false;
+    // Declared before `activations` (which references `vit_config` and
+    // `row_ptrs`) so `activations` is destroyed first.
+    ModelConfig vit_config;
+    std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> row_ptrs;
+    Activations activations;
+    MatStorageT<float> image_patches;
+    MatStorageT<float> pooled;
+
+    State(const RuntimeConfig& runtime_config, const ModelConfig& vit_cfg,
+          size_t patches, size_t patch_area_in, bool gemma4_vit,
+          ThreadingContext& ctx)
+        : num_patches(patches),
+          max_workers(ctx.pools.MaxWorkers()),
+          patch_area(patch_area_in),
+          is_gemma4_vit(gemma4_vit),
+          vit_config(vit_cfg),
+          activations(runtime_config, vit_config, patches, patches, ctx,
+                      row_ptrs),
+          image_patches(
+              "patches",
+              gemma4_vit ? Extents2D(patches, patch_area_in) : Extents2D(0, 0),
+              ctx.allocator, MatPadding::kOdd),
+          pooled("pooled",
+                 gemma4_vit && vit_cfg.pool_dim > 0
+                     ? Extents2D(
+                           patches / (static_cast<size_t>(vit_cfg.pool_dim) *
+                                      vit_cfg.pool_dim),
+                           vit_cfg.model_dim)
+                     : Extents2D(0, 0),
+                 ctx.allocator, MatPadding::kOdd) {
+      HWY_ASSERT(vit_cfg.pool_dim > 0 && vit_cfg.pool_dim <= 16);
+    }
+  };
+
+  std::unique_ptr<State> state;
+};
+// (-- LINT.ThenChange(gemma.cc:vit_workspace) --)
+
 // After construction, all methods are const and thread-compatible if using
 // separate `ThreadingContext` and `MatMulEnv` for each concurrent `Generate`.
 class Gemma {
@@ -234,10 +282,11 @@ class Gemma {
 
   // Generates image tokens via the ViT encoder. For Gemma 4 ViT, `image_tokens`
   // must hold at least `EffectiveMaxImageTokens` rows and is resized to the
-  // actual pooled count.
+  // actual pooled count. If `workspace` is non-null, ViT buffers are reused.
   void GenerateImageTokens(const RuntimeConfig& runtime_config, size_t seq_len,
                            const Image& image, ImageTokens& image_tokens,
-                           MatMulEnv& env, TimingInfo& timing_info) const;
+                           MatMulEnv& env, TimingInfo& timing_info,
+                           VitWorkspace* workspace = nullptr) const;
 
   // Computes a normalized embedding for embedding models (e.g.
   // EMBEDDING_GEMMA2_LM, EMBEDDING_GEMMA2). Supports multimodal embeddings
