@@ -135,7 +135,11 @@ cc_test(
     size = "small",
     timeout = "long",
     srcs = ["int_test.cc"],
-    features = ["fully_static_link"],
+    features = select({
+        # The Android NDK lacks static platform libraries such as liblog.a.
+        ":android": [],
+        "//conditions:default": ["fully_static_link"],
+    }),
     linkstatic = True,
     local_defines = ["HWY_IS_TEST"],
     # for test_suite.
@@ -154,7 +158,11 @@ cc_test(
     size = "small",
     timeout = "long",
     srcs = ["q4_0_test.cc"],
-    features = ["fully_static_link"],
+    features = select({
+        # The Android NDK lacks static platform libraries such as liblog.a.
+        ":android": [],
+        "//conditions:default": ["fully_static_link"],
+    }),
     linkstatic = True,
     local_defines = ["HWY_IS_TEST"],
     # for test_suite.
