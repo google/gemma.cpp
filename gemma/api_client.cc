@@ -157,10 +157,7 @@ class APIClient {
       if (input.empty()) continue;
 
       // Add user message with proper role
-      json user_message = {{"parts", {{{"text", input}}}}};
-      if (!api_key_.empty()) {
-        user_message["role"] = "user";
-      }
+      json user_message = {{"role", "user"}, {"parts", {{{"text", input}}}}};
       messages.push_back(user_message);
 
       // Create request using unified logic
@@ -182,10 +179,8 @@ class APIClient {
               // For streaming, the response is already displayed in real-time
               // Just add to message history for context
               json assistant_message = {
+                  {"role", "model"},
                   {"parts", {{{"text", assistant_response}}}}};
-              if (!api_key_.empty()) {
-                assistant_message["role"] = "model";
-              }
               messages.push_back(assistant_message);
             }
           }
@@ -208,10 +203,7 @@ class APIClient {
 
     if (messages.empty()) {
       // Single prompt
-      json user_message = {{"parts", {{{"text", prompt}}}}};
-      if (!api_key_.empty()) {
-        user_message["role"] = "user";
-      }
+      json user_message = {{"role", "user"}, {"parts", {{{"text", prompt}}}}};
       request["contents"] = json::array({user_message});
     } else {
       // Use provided message history

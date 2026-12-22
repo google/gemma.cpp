@@ -207,4 +207,24 @@ std::vector<int> WrapAndTokenize(const GemmaTokenizer& tokenizer,
   }
 }
 
+// Chat history
+std::vector<int> WrapAndTokenize(const GemmaTokenizer& tokenizer,
+                                 const GemmaChatTemplate& chat_template,
+                                 const PromptWrapping wrapping, size_t pos,
+                                 const std::vector<ChatTurn>& turns) {
+  HWY_ASSERT(!turns.empty() && !turns[0].is_model);
+  std::vector<int> out;
+  for (const ChatTurn& turn : turns) {
+    std::vector<int> tokens;
+    if (turn.is_model) {
+      HWY_ASSERT(tokenizer.Encode(turn.text, &tokens));
+    } else {
+      tokens = WrapAndTokenize(tokenizer, chat_template, wrapping,
+                               pos + out.size(), turn.text);
+    }
+    out.insert(out.cend(), tokens.cbegin(), tokens.cend());
+  }
+  return out;
+}
+
 }  // namespace gcpp
