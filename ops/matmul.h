@@ -757,9 +757,10 @@ struct MMPerKey {
   MMAutoTune<BRGeMMConfig> brgemm_autotune;
 #endif  // GEMMA_ONEDNN_BRGEMM
 #if GEMMA_ONEDNN_MATMUL
-  // Set true once the oneDNN matmul-primitive path handled this shape, so the
-  // benchmark can exclude the first (JIT + weight-reorder) call from timings.
-  bool onednn_built = false;
+  // Cached oneDNN matmul-primitive support for this shape. Avoids re-probing
+  // oneDNN on every call when it is unsupported (e.g. "ref:" fallback), and
+  // lets bench_matmul exclude the first (JIT + weight-reorder) call.
+  OneDnnStatus onednn_status = OneDnnStatus::kUnknown;
 #endif  // GEMMA_ONEDNN_MATMUL
 };
 

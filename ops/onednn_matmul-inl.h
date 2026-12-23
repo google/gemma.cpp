@@ -18,6 +18,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <unordered_map>
 
@@ -60,18 +61,35 @@ constexpr dnnl::memory::data_type OneDnnDstType() {
 // Computes C[M,N] = scale * (A[M,K] * B[N,K]^T) (+ add) using the dnnl::matmul
 // primitive, parallelized via the threadpool adapter. Scale and the optional
 // per-column bias are fused into the primitive, which writes final values
-// Returns false (with no writes to C) on any failure and
-// allows the caller to fall back to the stock path.
+// directly to C.
+// Returns kSupported on success. Returns kUnknown (with no writes to C) when a
+// per-call layout constraint prevents oneDNN dispatch (non-strided C), and
+// kNotSupported (with no writes to C) when oneDNN only offers a "ref:"
+// fallback or throws, so the caller can cache the result and skip future
+// oneDNN attempts for this shape.
 template <typename TA, typename TB, typename TC>
-static HWY_NOINLINE bool DoMatMul_OneDnn(const MatPtrT<TA>& A,
-                                         const MatPtrT<TB>& B, RowPtrs<TC> C,
-                                         size_t M, size_t K, size_t N,
-                                         float scale,
-                                         const float* add,
-                                         MatMulEnv& env,
-                                         size_t cluster_idx) {
+static HWY_NOINLINE OneDnnStatus DoMatMul_OneDnn(const MatPtrT<TA>& A,
+                                                 const MatPtrT<TB>& B,
+                                                 RowPtrs<TC> C, size_t M,
+                                                 size_t K, size_t N,
+                                                 float scale, const float* add,
+                                                 MatMulEnv& env,
+                                                 size_t cluster_idx) {
   static_assert(IsBF16<TA>() && IsBF16<TB>(),
                 "OneDnn matmul path expects BF16 A and B.");
+  // C: [M,N], written directly by the primitive. RowPtrs permits arbitrary
+  // per-row pointers, but oneDNN can only address a single leading dim, so
+  // verify the rows are regularly strided and bail to the stock path if not.
+  // Checked before probing oneDNN so non-strided C does not poison the cached
+  // status to kNotSupported.
+  TC* const C0 = C.Row(0);
+  const ptrdiff_t ldc = (M > 1) ? (C.Row(1) - C0) : static_cast<ptrdiff_t>(N);
+  if (ldc < static_cast<ptrdiff_t>(N)) return OneDnnStatus::kUnknown;
+  for (size_t m = 2; m < M; ++m) {
+    if (C.Row(m) != C0 + ldc * static_cast<ptrdiff_t>(m)) {
+      return OneDnnStatus::kUnknown;
+    }
+  }
   try {
     using dt = dnnl::memory::data_type;
     using dims = dnnl::memory::dims;
@@ -101,15 +119,8 @@ static HWY_NOINLINE bool DoMatMul_OneDnn(const MatPtrT<TA>& A,
     // A: [M,K] bf16, actual leading dim lda (handles non-packed A directly).
     const dnnl::memory::desc src_md({Mi, Ki}, dt::bf16, dims{lda, 1});
 
-    // C: [M,N], written directly by the primitive. RowPtrs permits arbitrary
-    // per-row pointers, but oneDNN can only address a single leading dim, so
-    // verify the rows are regularly strided and bail to the stock path if not.
-    TC* const C0 = C.Row(0);
-    const ptrdiff_t ldc = (M > 1) ? (C.Row(1) - C0) : static_cast<ptrdiff_t>(N);
-    if (ldc < static_cast<ptrdiff_t>(N)) return false;
-    for (size_t m = 1; m < M; ++m) {
-      if (C.Row(m) != C0 + ldc * static_cast<ptrdiff_t>(m)) return false;
-    }
+    // C: [M,N], written directly by the primitive (row regularity checked
+    // above).
     const dnnl::memory::desc dst_md({Mi, Ni}, OneDnnDstType<TC>(),
                                     dims{static_cast<int64_t>(ldc), 1});
 
@@ -129,6 +140,12 @@ static HWY_NOINLINE bool DoMatMul_OneDnn(const MatPtrT<TA>& A,
     attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
     const dnnl::matmul::primitive_desc pd(engine, src_md, wei_any, bias_md,
                                           dst_md, attr);
+    // Avoid oneDNN's scalar reference fallback ("ref:any") on CPUs without
+    // BF16 matmul JIT support; let the caller fall back to the Highway path.
+    const char* impl = pd.impl_info_str();
+    if (impl != nullptr && strncmp(impl, "ref:", 4) == 0) {
+      return OneDnnStatus::kNotSupported;
+    }
     const dnnl::memory::desc weights_md = pd.weights_desc();
     dnnl::matmul prim(pd);
 
@@ -188,9 +205,9 @@ static HWY_NOINLINE bool DoMatMul_OneDnn(const MatPtrT<TA>& A,
     }
     prim.execute(stream, args);
     stream.wait();
-    return true;
+    return OneDnnStatus::kSupported;
   } catch (...) {
-    return false;
+    return OneDnnStatus::kNotSupported;
   }
 }
 
