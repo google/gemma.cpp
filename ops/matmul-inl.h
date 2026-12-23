@@ -1962,12 +1962,18 @@ HWY_NOINLINE MMPerKey* MatMul(const MatPtrT<TA>& A, const MatPtrT<TB>& B,
   // OneDNN matmul-primitive path for BF16xBF16 via the threadpool runtime.
   // M == 1 was showing worse performance with OneDNN.
   if constexpr (IsBF16<TA>() && IsBF16<TB>()) {
-    if (M > 1) {
+    // NOMUTANTS(LCR): Fast-path cache skip; on CPUs without BF16 JIT,
+    // re-probing oneDNN returns the same kNotSupported result at higher cost.
+    if (M > 1 && per_key.onednn_status != OneDnnStatus::kNotSupported) {
       const float scale = A.Scale() * B.Scale();
-      if (DoMatMul_OneDnn(A, B, C_rows, M, K, N, scale, add, env,
-                          cluster_idx)) {
-        per_key.onednn_built = true;
+      const OneDnnStatus status = DoMatMul_OneDnn(A, B, C_rows, M, K, N, scale,
+                                                  add, env, cluster_idx);
+      if (status == OneDnnStatus::kSupported) {
+        per_key.onednn_status = OneDnnStatus::kSupported;
         return &per_key;
+      }
+      if (status == OneDnnStatus::kNotSupported) {
+        per_key.onednn_status = OneDnnStatus::kNotSupported;
       }
       // oneDNN path failed/declined; fall through to standard matmul.
     }

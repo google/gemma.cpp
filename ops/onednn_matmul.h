@@ -57,6 +57,13 @@
 
 namespace gcpp {
 
+// Support status of the oneDNN matmul-primitive path for an MMPerKey shape.
+enum class OneDnnStatus : uint8_t {
+  kUnknown,       // Not yet probed for this shape/key (or skipped per-call).
+  kSupported,     // Supported and executed by a non-reference oneDNN kernel.
+  kNotSupported,  // Rejected by oneDNN (e.g. "ref:" fallback or error); skip.
+};
+
 inline dnnl::engine& OneDnnEngine() {
   static dnnl::engine engine(dnnl::engine::kind::cpu, 0);
   return engine;
