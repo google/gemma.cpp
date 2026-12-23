@@ -677,7 +677,10 @@ cc_test(
         "@highway//:hwy_test_util",
         "@highway//:nanobenchmark",
         "@highway//:thread_pool",
-    ],
+    ] + select({
+        ":gemma_onednn_matmul": ["@onednn_tp//:onednn"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_library(
