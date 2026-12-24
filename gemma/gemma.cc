@@ -95,6 +95,10 @@ void Attention(LayerAttentionType type, const size_t num_tokens,
                const size_t layer_idx, const LayerWeightsPtrs& layer,
                Activations& activations, QBatch& qbatch, MatMulEnv& env) {
   const int kFlags = 0;
+  const size_t active_qkv_dim =
+      layer.layer_config.heads * layer.layer_config.qkv_dim;
+  activations.attention.q.OverrideCols(active_qkv_dim);
+  activations.attention.att_out.OverrideCols(active_qkv_dim);
   if (IsTiledAttention(activations.attention_impl)) {
     TiledAttention(activations.attention_impl, num_tokens, layer_idx, layer,
                    activations.attention, qbatch, env, kFlags);
@@ -387,6 +391,9 @@ static void T5GemmaEncoderAttentionReference(
   const size_t kv_heads = layer_config.kv_heads;
   const size_t heads_per_kv = heads / kv_heads;
 
+  q.OverrideCols(heads * qkv_dim);
+  kv.OverrideCols(2 * kv_heads * qkv_dim);
+  att_out.OverrideCols(heads * qkv_dim);
   CallMatMul(pre_att_rms_out, layer.qkv_einsum_w1, /*add=*/nullptr, env, q);
   CallMatMul(pre_att_rms_out, layer.qkv_einsum_w2, /*add=*/nullptr, env, kv);
   T5GemmaApplyRope(layer_config, inv_timescale,
@@ -451,6 +458,8 @@ static void T5GemmaEncoderFFW(const T5GemmaEncoderLayerWeightsPtrs& layer,
                               MatStorageT<BF16>& pre_ffw_rms_out,
                               MatStorageT<BF16>& c1, MatStorageT<BF16>& c2,
                               MatStorageT<float>& ffw_out, MatMulEnv& env) {
+  c1.OverrideCols(layer.layer_config.ff_hidden_dim);
+  c2.OverrideCols(layer.layer_config.ff_hidden_dim);
   RMSNormBatched(hidden_states, layer.pre_ffw_norm_scale, pre_ffw_rms_out,
                  env.ctx);
 
@@ -650,7 +659,10 @@ static void T5GemmaWriteDecoderKV(const T5GemmaDecoderLayerWeightsPtrs& layer,
     }
     const size_t pos = qbatch.Pos(qi);
     HWY_ASSERT(pos < qbatch.KV(qi).SeqLen());
-    KV_t* dst = qbatch.KV(qi).kv_cache.Row(pos) + layer_idx * cache_layer_size;
+    const size_t layer_offset =
+        qbatch.KV(qi).cache ? qbatch.KV(qi).cache->layer_flat_offsets[layer_idx]
+                            : layer_idx * cache_layer_size;
+    KV_t* dst = qbatch.KV(qi).kv_cache.Row(pos) + layer_offset;
     const float* src = kv.Row(qi);
     for (size_t i = 0; i < cache_layer_size; ++i) {
       dst[i] = hwy::ConvertScalarTo<KV_t>(src[i]);
@@ -670,6 +682,9 @@ static void T5GemmaDecoderSelfAttentionReference(
   const size_t heads_per_kv = heads / kv_heads;
   const size_t cache_layer_size = layer_config.CacheLayerSize();
 
+  activations.attention.q.OverrideCols(heads * qkv_dim);
+  kv.OverrideCols(2 * kv_heads * qkv_dim);
+  activations.attention.att_out.OverrideCols(heads * qkv_dim);
   RMSNormBatched(activations.x, layer.pre_self_attention_norm_scale,
                  activations.attention.pre_att_rms_out, env.ctx);
   CallMatMul(activations.attention.pre_att_rms_out, layer.self_qkv_einsum_w1,
@@ -685,14 +700,17 @@ static void T5GemmaDecoderSelfAttentionReference(
     const size_t query_pos = qbatch.Pos(qi);
     const size_t start_pos =
         T5GemmaDecoderStartPos(config, layer_idx, query_pos);
+    const size_t layer_offset =
+        qbatch.KV(qi).cache ? qbatch.KV(qi).cache->layer_flat_offsets[layer_idx]
+                            : layer_idx * cache_layer_size;
     for (size_t head = 0; head < heads; ++head) {
       const size_t kv_head = head / heads_per_kv;
       const float* query = activations.attention.q.Row(qi) + head * qkv_dim;
 
       float max_score = -std::numeric_limits<float>::infinity();
       for (size_t key_pos = start_pos; key_pos <= query_pos; ++key_pos) {
-        const KV_t* key = qbatch.KV(qi).kv_cache.Row(key_pos) +
-                          layer_idx * cache_layer_size + kv_head * 2 * qkv_dim;
+        const KV_t* key = qbatch.KV(qi).kv_cache.Row(key_pos) + layer_offset +
+                          kv_head * 2 * qkv_dim;
         float score = 0.0f;
         for (size_t dim = 0; dim < qkv_dim; ++dim) {
           score += query[dim] * hwy::ConvertScalarTo<float>(key[dim]);
@@ -705,8 +723,8 @@ static void T5GemmaDecoderSelfAttentionReference(
       float* out = activations.attention.att_out.Row(qi) + head * qkv_dim;
       std::fill(out, out + qkv_dim, 0.0f);
       for (size_t key_pos = start_pos; key_pos <= query_pos; ++key_pos) {
-        const KV_t* key = qbatch.KV(qi).kv_cache.Row(key_pos) +
-                          layer_idx * cache_layer_size + kv_head * 2 * qkv_dim;
+        const KV_t* key = qbatch.KV(qi).kv_cache.Row(key_pos) + layer_offset +
+                          kv_head * 2 * qkv_dim;
         const KV_t* value = key + qkv_dim;
         float score = 0.0f;
         for (size_t dim = 0; dim < qkv_dim; ++dim) {
@@ -741,6 +759,8 @@ static void T5GemmaDecoderCrossAttentionReference(
   const size_t kv_heads = layer_config.kv_heads;
   const size_t heads_per_kv = heads / kv_heads;
 
+  activations.attention.q.OverrideCols(heads * qkv_dim);
+  activations.attention.att_out.OverrideCols(heads * qkv_dim);
   RMSNormBatched(activations.x, layer.pre_cross_attention_norm_scale,
                  activations.attention.pre_att_rms_out, env.ctx);
   CallMatMul(activations.attention.pre_att_rms_out, layer.cross_q_einsum_w,
@@ -811,6 +831,8 @@ static void T5GemmaDecoderCrossAttentionReference(
 
 static void T5GemmaDecoderFFW(const T5GemmaDecoderLayerWeightsPtrs& layer,
                               Activations& activations, MatMulEnv& env) {
+  activations.C1.OverrideCols(layer.layer_config.ff_hidden_dim);
+  activations.C2.OverrideCols(layer.layer_config.ff_hidden_dim);
   RMSNormBatched(activations.x, layer.pre_ffw_norm_scale,
                  activations.pre_ffw_rms_out, env.ctx);
 
@@ -989,8 +1011,8 @@ static void T5GemmaGenerateT(const ModelConfig& config,
       HWY_MIN(runtime_config.max_generated_tokens, qbatch.KV(0).SeqLen());
   const LayerConfig& layer_config = config.decoder_layer_configs[0];
   MatStorageT<float> decoder_kv(MatFactory(
-      "t5_d_kv", qbatch.Size(),
-      2 * layer_config.kv_heads * layer_config.qkv_dim, env.ctx.allocator));
+      "t5_d_kv", qbatch.Size(), MaxKVCols(config.decoder_layer_configs),
+      env.ctx.allocator));
   decoder_kv.AllocateAndAttachRowPtrs(env.row_ptrs);
   MatStorageT<float> inv_timescale = CreateInvTimescale(
       env.ctx.allocator, layer_config.qkv_dim,
@@ -1571,7 +1593,9 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
                              Activations& activations, QBatch& qbatch,
                              MatMulEnv& env, TimingInfo& timing_info) {
   size_t max_prompt_size = 0;
+  size_t max_end_pos = 0;
   bool all_prefix_end_are_zero = true;
+  bool all_initial_pos_are_zero = true;
   size_t total_prefill_tokens = 0;  // only for throughput stats.
   const size_t seq_len = qbatch.KV(0).SeqLen();
   for (size_t qi = 0; qi < qbatch.Size(); ++qi) {
@@ -1580,22 +1604,26 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
     // start with <end_of_turn>.
     HWY_ASSERT(prompt.size() != 0);
 
+    // We use a single divisor, so all sequence lengths must be the same.
+    HWY_ASSERT(qbatch.KV(qi).SeqLen() == seq_len);
+
+    const size_t start_pos = qbatch.Pos(qi);
+    if (start_pos > seq_len || prompt.size() > seq_len - start_pos) {
+      HWY_ABORT(
+          "pos = %zu + prompt_size = %zu exceeds seq_len = %zu, increase "
+          "--seq_len to at least that.",
+          start_pos, prompt.size(), seq_len);
+    }
+
     max_prompt_size = HWY_MAX(max_prompt_size, prompt.size());
+    max_end_pos = HWY_MAX(max_end_pos, start_pos + prompt.size());
 
     // Prefill stops before size - 1 because the last prompt token is the
     // first input token for generation.
     total_prefill_tokens += prompt.size() - 1;
 
     all_prefix_end_are_zero &= qbatch.PrefixEnd(qi) == 0;
-
-    // We use a single divisor, so all sequence lengths must be the same.
-    HWY_ASSERT(qbatch.KV(qi).SeqLen() == seq_len);
-  }
-  if (max_prompt_size > seq_len) {
-    HWY_ABORT(
-        "max_prompt_size = %zu, seq_len = %zu, increase --seq_len to at least "
-        "that.",
-        max_prompt_size, seq_len);
+    all_initial_pos_are_zero &= start_pos == 0;
   }
   HWY_ASSERT(activations.attention.div_seq_len.GetDivisor() == seq_len);
 
@@ -1608,10 +1636,10 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
     HWY_ASSERT(!(runtime_config.use_mtp && !weights.mtp_layers.empty()));
   }
   // Batch over the larger of prompt length, or queries. `PrefillQBatch` always
-  // stops before the last prompt token, so `prefill_last_token` requires the
-  // token-batched path.
+  // stops before the last prompt token and assumes start pos 0, so
+  // `prefill_last_token` or non-zero start pos requires the token-batched path.
   if ((qbatch.Size() > max_prompt_size) && all_prefix_end_are_zero &&
-      !runtime_config.prefill_last_token) {
+      all_initial_pos_are_zero && !runtime_config.prefill_last_token) {
     activations.SetBatchSize(qbatch.Size());  // required before PrefillQBatch
     PrefillQBatch(max_prompt_size, config, runtime_config, weights, activations,
                   qbatch, env, non_eos);
@@ -1625,10 +1653,11 @@ size_t PrefillTBatchOrQBatch(const ModelConfig& config,
   // queries_pos have been incremented by Prefill.
 
   size_t max_gen_steps = runtime_config.max_generated_tokens;
-  if (max_prompt_size + max_gen_steps > seq_len) {
+  const size_t remaining = seq_len - max_end_pos;
+  if (max_gen_steps > remaining) {
     HWY_WARN("prefill %zu + max_gen_steps %zu > seq_len %zu, truncating.",
-             max_prompt_size, max_gen_steps, seq_len);
-    max_gen_steps = seq_len - max_prompt_size;
+             max_end_pos, max_gen_steps, seq_len);
+    max_gen_steps = remaining;
   }
 
   return max_gen_steps;

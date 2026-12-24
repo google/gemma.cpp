@@ -190,7 +190,7 @@ class VitGemma4Attention {
     const size_t heads = layer_config_.heads;
     const size_t kv_heads = layer_config_.kv_heads;
     const size_t qkv_dim = layer_config_.qkv_dim;
-    HWY_DASSERT(qkv_dim >= 64);
+    HWY_ASSERT(qkv_dim >= 64);
     auto& qkv = activations_.attention.q;
 
     float inv_timescale[16];
@@ -292,7 +292,7 @@ class VitGemma4Attention {
     const size_t qkv_dim = layer_config_.qkv_dim;
 
     HWY_ASSERT(qkv.Rows() == num_real_patches_);
-    HWY_ASSERT(qkv.Cols() == (heads + 2 * kv_heads) * qkv_dim);
+    qkv.OverrideCols((heads + 2 * kv_heads) * qkv_dim);
 
     // Q part:
     MatPtrT<float> q_part("q_part",
@@ -472,6 +472,8 @@ class VitGemma4Attention {
     const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
     const size_t kRoundedKVDim = hwy::RoundUpTo(qkv_dim, 2 * kNF);
     auto& attn = activations_.attention;
+    attn.q_bf.OverrideCols(heads * qkv_dim);
+    attn.att_out.OverrideCols(heads * qkv_dim);
     HWY_DASSERT(static_cast<size_t>(attn.div_seq_len.GetDivisor()) ==
                 num_real_patches_);
     const float query_scale = 1.0f;
@@ -605,6 +607,7 @@ void PrefillVitGemma4(const ModelConfig& model_config,
   const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
   activations.attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
   activations.attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
+  activations.attention.vit_kv_reshaped = true;
 
   // 2. Embed patches & add position embeddings
   EmbedImagePatchesGemma4(resized_image, model_config, weights, activations,
