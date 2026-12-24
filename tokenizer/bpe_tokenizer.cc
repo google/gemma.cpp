@@ -207,12 +207,40 @@ bool IsWhitespace(uint32_t cp) {
   return cp >= 0x2000 && cp <= 0x200A;
 }
 
-bool IsNumber(uint32_t cp) { return cp >= '0' && cp <= '9'; }
+// Unicode general-category tables shared with the DeepSeek tokenizer, used to
+// match the `\p{L}` and `\p{N}` classes of the pre-tokenizer regex.
+struct URange {
+  uint32_t lo, hi;
+};
+#include "deepseek/dsv4_unicode_ranges.inc"
 
+template <size_t N>
+bool InRanges(const URange (&ranges)[N], uint32_t cp) {
+  size_t lo = 0, hi = N;
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (cp < ranges[mid].lo) {
+      hi = mid;
+    } else if (cp > ranges[mid].hi) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `\p{N}`: includes non-ASCII digits such as full-width "１" and "①".
+bool IsNumber(uint32_t cp) {
+  if (cp < 0x80) return cp >= '0' && cp <= '9';
+  return InRanges(kNumberRanges, cp);
+}
+
+// `\p{L}`: excludes combining marks (Thai vowel signs, Arabic harakat),
+// punctuation and symbols, which the regex treats as non-letters.
 bool IsLetter(uint32_t cp) {
-  if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return true;
-  if (cp < 0x80) return false;
-  return !IsWhitespace(cp) && !IsNumber(cp);
+  if (cp < 0x80) return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+  return InRanges(kLetterRanges, cp);
 }
 
 uint32_t AsciiLower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
