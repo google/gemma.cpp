@@ -103,10 +103,10 @@ GemmaChatTemplate::GemmaChatTemplate(const GemmaTokenizer& tokenizer,
     vlm_soi_ = {255999};
     vlm_eoi_ = {258882};
   } else if (model == Model::GEMMA4_2B || model == Model::GEMMA4_E4B) {
-    // HF format: \n\n<|image><|image|>...<image|>\n\n
-    // Token 108 = \n in Gemma 4 tokenizer.
-    vlm_soi_ = {108, 108, 255999};  // \n\n<|image>
-    vlm_eoi_ = {258882, 108, 108};  // <image|>\n\n
+    // Reference format: \n\n<|image><|image|>...<image|>\n\n
+    // Token 108 = \n\n in Gemma 4 tokenizer (107 = \n).
+    vlm_soi_ = {108, 255999};  // \n\n<|image>
+    vlm_eoi_ = {258882, 108};  // <image|>\n\n
   } else {
     vlm_soi_.reserve(2);
     HWY_ASSERT(tokenizer.Encode("\n\n<start_of_image>", &vlm_soi_));
