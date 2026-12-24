@@ -14,8 +14,11 @@
 // limitations under the License.
 
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -188,6 +191,84 @@ TEST_F(BpeTokenizerTest, CompactRoundTrip) {
   ASSERT_TRUE(bpe_->Decode(ids, &json_text));
   ASSERT_TRUE(compact_bpe.Decode(ids, &compact_text));
   EXPECT_EQ(compact_text, json_text);
+}
+
+// Builds a compact byte-level BPE blob (same layout as `pack_bpe_tokenizer` in
+// python/convert_from_safetensors.py) whose vocab is the 256 GPT-2 byte tokens
+// (id == byte value) plus one token per merge.
+std::string ByteLevelBlob(
+    const std::vector<std::pair<unsigned char, unsigned char>>& merges) {
+  // GPT-2 bytes_to_unicode.
+  std::vector<std::string> vocab(256);
+  int n = 0;
+  for (int b = 0; b < 256; ++b) {
+    const bool direct = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) ||
+                        (b >= 0xAE && b <= 0xFF);
+    const uint32_t cp = direct ? static_cast<uint32_t>(b) : 256u + n++;
+    std::string s;
+    if (cp < 0x80) {
+      s.push_back(static_cast<char>(cp));
+    } else {
+      s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    vocab[b] = s;
+  }
+  std::vector<uint32_t> merge_ids;
+  for (const auto& [left, right] : merges) {
+    merge_ids.push_back(left);
+    merge_ids.push_back(right);
+    vocab.push_back(vocab[left] + vocab[right]);
+  }
+
+  std::vector<uint32_t> words;
+  words.push_back(1u << 2);  // kFlagByteLevel
+  words.push_back(0);        // unk_id
+  words.push_back(static_cast<uint32_t>(vocab.size()));
+  for (const std::string& token : vocab) {
+    const size_t num_u32 = (token.size() + 3) / 4;
+    std::string padded = token;
+    padded.resize(num_u32 * 4, '\0');
+    words.push_back(static_cast<uint32_t>(num_u32));
+    for (size_t i = 0; i < num_u32; ++i) {
+      uint32_t u32;
+      std::memcpy(&u32, padded.data() + 4 * i, 4);
+      words.push_back(u32);
+    }
+  }
+  words.push_back(static_cast<uint32_t>(merge_ids.size()));
+  words.insert(words.end(), merge_ids.begin(), merge_ids.end());
+  words.push_back(0);  // added_ids
+  words.insert(words.begin(), static_cast<uint32_t>(words.size()));
+  return std::string(reinterpret_cast<const char*>(words.data()),
+                     words.size() * sizeof(uint32_t));
+}
+
+// The byte-level pre-tokenizer must follow the Unicode classes of the Qwen /
+// GPT-4 style regex: `\p{N}` digits (e.g. full-width "１") are single-digit
+// pieces, and combining marks (e.g. Thai U+0E31) are not letters. BPE merges
+// must therefore not cross those piece boundaries.
+TEST(BpeTokenizerByteLevelTest, UnicodeLettersAndNumbers) {
+  // Merges that would only apply across a pre-tokenizer piece boundary.
+  const GemmaTokenizer bpe(CreateBpeTokenizer(ByteLevelBlob({
+      {'a', 0xEF},   // "a" + first byte of "１" (EF BC 91)
+      {0x91, 0xEF},  // last byte of "１" + first byte of the next "１"
+      {0x81, 0xE0},  // last byte of Thai "ก" (E0 B8 81) + first of U+0E31
+      {'b', 'c'},    // within one letter piece
+  })));
+
+  std::vector<int> ids;
+  // HuggingFace: ["a", "１", "１"].
+  ASSERT_TRUE(bpe.Encode("a\xEF\xBC\x91\xEF\xBC\x91", &ids));
+  EXPECT_EQ(ids, (std::vector<int>{'a', 0xEF, 0xBC, 0x91, 0xEF, 0xBC, 0x91}));
+
+  // HuggingFace: ["ก", U+0E31].
+  ASSERT_TRUE(bpe.Encode("\xE0\xB8\x81\xE0\xB8\xB1", &ids));
+  EXPECT_EQ(ids, (std::vector<int>{0xE0, 0xB8, 0x81, 0xE0, 0xB8, 0xB1}));
+
+  // Merges within a piece still apply.
+  ASSERT_TRUE(bpe.Encode("bc", &ids));
+  EXPECT_EQ(ids, (std::vector<int>{256 + 3}));
 }
 
 }  // namespace
