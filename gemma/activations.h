@@ -190,7 +190,8 @@ struct AttentionActivations {
         inv_timescale_global(CreateInvTimescale(
             allocator, max_qkv_dim,
             layer_config.post_qk == PostQKType::HalfRope,
-            config.global_rope_theta, config.partial_rotary_factor)),
+            config.global_rope_theta, config.partial_rotary_factor,
+            config.global_rope_scale)),
         s_att_q(config.is_encoder_decoder ? config.decoder_num_layers
                                           : config.num_layers,
                 max_workers),
