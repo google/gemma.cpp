@@ -37,7 +37,7 @@ struct KVCache;
 
 // A non-owning view of a KVCache.
 struct KVCachePtr {
-  bool IsEmpty() const { return kv_cache.Rows() == 0; }
+  bool IsEmpty() const;
   size_t SeqLen() const;
 
   bool IsTiled() const;
@@ -258,6 +258,10 @@ inline size_t KVCachePtr::SeqLen() const {
 inline bool KVCachePtr::IsTiled() const {
   // MPU code create a KVCachePtr without kv_cache.
   return cache != nullptr && cache->tiled_seq_len.has_value();
+}
+
+inline bool KVCachePtr::IsEmpty() const {
+  return !IsTiled() && kv_cache.Rows() == 0;
 }
 
 // Advances (`chunk`, `row`) by `tiles.size()` tiles through `kvs`, writing each
