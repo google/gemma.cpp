@@ -466,6 +466,12 @@ cc_library(
         ":gemma_onednn_brgemm": ["@onednn"],
         ":gemma_onednn_matmul": ["@onednn_tp//:onednn"],
         "//conditions:default": [],
+    }) + select({
+        ":gemma_onednn_matmul": [
+            ":zones",
+            "@highway//:thread_pool",
+        ],
+        "//conditions:default": [],
     }),
 )
 
@@ -514,6 +520,16 @@ cc_library(
     hdrs = [
         "ops/matmul_static.h",
     ],
+    copts = select({
+        ":gemma_onednn_brgemm": ["-fexceptions"],
+        ":gemma_onednn_matmul": ["-fexceptions"],
+        "//conditions:default": [],
+    }),
+    features = select({
+        ":gemma_onednn_brgemm": ["-use_header_modules"],
+        ":gemma_onednn_matmul": ["-use_header_modules"],
+        "//conditions:default": [],
+    }),
     textual_hdrs = [
         "ops/brgemm-inl.h",
         "ops/matmul_static-inl.h",
@@ -675,6 +691,16 @@ cc_test(
     size = "small",
     timeout = "long",
     srcs = ["ops/bench_matmul.cc"],
+    copts = select({
+        ":gemma_onednn_brgemm": ["-fexceptions"],
+        ":gemma_onednn_matmul": ["-fexceptions"],
+        "//conditions:default": [],
+    }),
+    features = select({
+        ":gemma_onednn_brgemm": ["-use_header_modules"],
+        ":gemma_onednn_matmul": ["-use_header_modules"],
+        "//conditions:default": [],
+    }),
     linkstatic = True,
     local_defines = ["HWY_IS_TEST"],
     tags = [
@@ -868,6 +894,16 @@ cc_library(
         "gemma/attention.h",
         "gemma/flash_attention.h",
     ],
+    copts = select({
+        ":gemma_onednn_brgemm": ["-fexceptions"],
+        ":gemma_onednn_matmul": ["-fexceptions"],
+        "//conditions:default": [],
+    }),
+    features = select({
+        ":gemma_onednn_brgemm": ["-use_header_modules"],
+        ":gemma_onednn_matmul": ["-use_header_modules"],
+        "//conditions:default": [],
+    }),
     textual_hdrs = [
         "gemma/gemma-inl.h",
         "gemma/flash_attention_arm-inl.h",
@@ -1164,7 +1200,8 @@ cc_test(
         ":configs",
         ":cross_entropy",
         ":gemma_lib",
-        "@googletest//:gtest_main",  # buildcleaner: keep
+        # Defines its own main.
+        "@googletest//:gtest",
         "@highway//:hwy",
         "@highway//:hwy_test_util",
     ],
