@@ -344,6 +344,18 @@ static ModelConfig ReadOrDeduceConfig(BlobReader& reader,
           ModelPrefix(config.model));
       config.final_cap = 30.0f;
     }
+    // Gemma 3 27B checkpoints exported with older configs stored SqrtKeySize
+    // (1/sqrt(128)) instead of 1/sqrt(model_dim / heads) = 1/sqrt(168).
+    if ((config.model == Model::GEMMA3_27B ||
+         config.model == Model::GEMMA3_27B_LM) &&
+        config.query_scale == QueryScaleType::SqrtKeySize) {
+      HWY_WARN(
+          "Gemma 3 27B model %s was exported with query_scale=SqrtKeySize; "
+          "overriding to SqrtModelDimDivNumHeads. Consider re-exporting the "
+          "model to avoid this warning.",
+          ModelPrefix(config.model));
+      config.query_scale = QueryScaleType::SqrtModelDimDivNumHeads;
+    }
     config.Validate();
     // We trust the deserialized config, but checking helps to validate the
     // deduction, which we rely on below for pre-2025 files.
