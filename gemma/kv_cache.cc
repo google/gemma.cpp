@@ -272,31 +272,36 @@ KVCache::KVCache(const ModelConfig& config, const InferenceArgs& inference_args,
 
   if (runtime_config.attention_impl == AttentionImpl::kFlash ||
       IsTiledAttention(runtime_config.attention_impl)) {
+    const bool is_tiled = IsTiledAttention(runtime_config.attention_impl);
+    const bool use_tiled_only =
+        is_tiled && !config.is_encoder_decoder && !config.HasMLA();
     kv_is_scratch = runtime_config.attention_impl == AttentionImpl::kFlash &&
                     !config.is_encoder_decoder && !config.HasMLA();
-    size_t projection_cols = config.KVCacheCols();
-    size_t projection_rows = CappedSeqLen(config, inference_args);
-    if (kv_is_scratch) {
-      projection_cols = 0;
-      for (const LayerConfig& layer : kv_layer_configs) {
-        projection_cols = std::max(projection_cols, layer.CacheLayerSize());
-      }
-      projection_rows =
-          std::min(projection_rows,
-                   std::max(size_t{1}, runtime_config.prefill_tbatch_size));
-    }
-    kv_cache =
-        MatStorageT<KV_t>("kv", Extents2D(projection_rows, projection_cols),
-                          allocator, MatPadding::kOdd);
     const size_t num_tiles =
         hwy::DivCeil(CappedSeqLen(config, inference_args), kTileSize);
     tiled_seq_len = num_tiles * kTileSize;
-    const size_t kv_rows =
-        hwy::RoundUpTo(tiled_seq_len.value(), kMaxBF16PerVector);
-    k_cache = MatStorageT<KV_t>("k", Extents2D(kv_rows, k_v_cols), allocator,
-                                MatPadding::kPacked);
-    v_cache = MatStorageT<KV_t>("v", Extents2D(kv_rows, k_v_cols), allocator,
-                                MatPadding::kPacked);
+    if (!use_tiled_only) {
+      size_t projection_cols = config.KVCacheCols();
+      size_t projection_rows = CappedSeqLen(config, inference_args);
+      if (kv_is_scratch) {
+        projection_cols = 0;
+        for (const LayerConfig& layer : kv_layer_configs) {
+          projection_cols = std::max(projection_cols, layer.CacheLayerSize());
+        }
+        projection_rows =
+            std::min(projection_rows,
+                     std::max(size_t{1}, runtime_config.prefill_tbatch_size));
+      }
+      kv_cache =
+          MatStorageT<KV_t>("kv", Extents2D(projection_rows, projection_cols),
+                            allocator, MatPadding::kOdd);
+      const size_t kv_rows =
+          hwy::RoundUpTo(tiled_seq_len.value(), kMaxBF16PerVector);
+      k_cache = MatStorageT<KV_t>("k", Extents2D(kv_rows, k_v_cols), allocator,
+                                  MatPadding::kPacked);
+      v_cache = MatStorageT<KV_t>("v", Extents2D(kv_rows, k_v_cols), allocator,
+                                  MatPadding::kPacked);
+    }
     // Default flash reads k_cache/v_cache, never the compact tiled buffers.
     if (kv_is_scratch) return;
     Type kv_cache_type;
@@ -530,7 +535,9 @@ static uint8_t* RebaseInto(const MatPtr& tile, const MatPtr& from, MatPtr& to) {
 KVCache KVCache::Copy() {
   KVCache copy(kv_cache.Extents(), num_layers, kv_heads, qkv_dim, allocator_);
 
-  CopyMat(kv_cache, copy.kv_cache);
+  if (kv_cache.HasPtr()) {
+    CopyMat(kv_cache, copy.kv_cache);
+  }
   copy.kv_is_scratch = kv_is_scratch;
   if (kv_is_scratch) {
     copy.k_cache = MatStorageT<KV_t>("k", k_cache.Extents(), allocator_,
