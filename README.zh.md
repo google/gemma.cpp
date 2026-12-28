@@ -62,14 +62,14 @@ gemma.cpp 主要面向实验和前沿研究场景。它旨在通过最小依赖�
 在开始之前，应确保系统已安装：
 
 - [CMake](https://cmake.org/)
-- [Clang C++ 编译器](https://clang.llvm.org/get_started.html)，至少支持 C++17。
+- [Clang C++ 编译器](https://clang.llvm.org/get_started.html)，至少支持 C++20。
 - 用于解压 Kaggle 下载归档文件的 `tar` 工具。
 
-在 Windows 上进行原生构建需要 Visual Studio 2022 Build Tools 以及可选的 Clang/LLVM C++ 前端（`clang-cl`）。可以通过 [`winget`](https://learn.microsoft.com/en-us/windows/package-manager/winget/) 在命令行中安装：
+`windows` 预设使用 Visual Studio 2026 生成器，需要 CMake 4.2 或更高版本。可以通过 [`winget`](https://learn.microsoft.com/en-us/windows/package-manager/winget/) 安装 Visual Studio 2026 Build Tools 和 `ClangCL` 工具集（`clang-cl`）：
 
 ```sh
 winget install --id Kitware.CMake
-winget install --id Microsoft.VisualStudio.2022.BuildTools --force --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools;installRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang --add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
+winget install --id Microsoft.VisualStudio.BuildTools --force --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools;installRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang --add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
 ```
 
 ### 步骤 1：从 Kaggle 或 Hugging Face Hub 获取模型权重与分词器
@@ -131,7 +131,7 @@ cmake --preset windows
 cmake --build --preset windows -j [并行编译线程数]
 ```
 
-构建成功后，`build/` 目录下将生成 `gemma.exe` 可执行文件。
+构建成功后，`build/Release/` 目录下将生成 `gemma.exe` 可执行文件。
 
 #### Bazel
 
@@ -149,7 +149,7 @@ https://github.com/jart/gemma3/blob/main/Makefile
 
 ### 步骤 4：运行
 
-现在可以在 `build/` 目录下运行 `gemma`。
+在 `build/` 目录下，类 Unix 系统使用 `./gemma`，Windows 使用 `.\Release\gemma.exe`。
 
 `gemma` 具有以下必选参数：
 
@@ -350,7 +350,7 @@ $ ./gemma [...]
 若要将 `gemma` 可执行文件作为命令行工具使用，可以创建一个完整指定参数的别名（alias）：
 
 ```sh
-alias gemma2b="~/gemma.cpp/build/gemma -- --tokenizer ~/gemma.cpp/build/tokenizer.spm --weights ~/gemma.cpp/build/gemma2-2b-it-sfp.sbs --verbosity 0"
+alias gemma2b="~/gemma.cpp/build/gemma --tokenizer ~/gemma.cpp/build/tokenizer.spm --weights ~/gemma.cpp/build/gemma2-2b-it-sfp.sbs --verbosity 0"
 ```
 
 请将上述路径替换为您实际下载的模型和分词器路径。

@@ -92,17 +92,17 @@ Before starting, you should have installed:
 
 - [CMake](https://cmake.org/)
 - [Clang C++ compiler](https://clang.llvm.org/get_started.html), supporting at
-  least C++17.
+  least C++20.
 - `tar` for extracting archives from Kaggle.
 
-Building natively on Windows requires the Visual Studio 2012 Build Tools with the
-optional Clang/LLVM C++ frontend (`clang-cl`). This can be installed from the
-command line with
+The `windows` preset uses the Visual Studio 2026 generator and requires CMake
+4.2 or later. Install Visual Studio 2026 Build Tools with the `ClangCL` toolset
+(`clang-cl`) using
 [`winget`](https://learn.microsoft.com/en-us/windows/package-manager/winget/):
 
 ```sh
 winget install --id Kitware.CMake
-winget install --id Microsoft.VisualStudio.2022.BuildTools --force --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools;installRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang --add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
+winget install --id Microsoft.VisualStudio.BuildTools --force --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools;installRecommended --add Microsoft.VisualStudio.Component.VC.Llvm.Clang --add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
 ```
 
 ### Step 1: Obtain model weights and tokenizer from Kaggle or Hugging Face Hub
@@ -186,7 +186,7 @@ cmake --build --preset windows -j [number of parallel threads to use]
 ```
 
 If the build is successful, you should now have a `gemma.exe` executable in the
-`build/` directory.
+`build/Release/` directory.
 
 #### Bazel
 
@@ -205,7 +205,8 @@ https://github.com/jart/gemma3/blob/main/Makefile
 
 ### Step 4: Run
 
-You can now run `gemma` from inside the `build/` directory.
+From inside the `build/` directory, run `./gemma` on Unix-like systems or
+`.\Release\gemma.exe` on Windows.
 
 `gemma` has the following required arguments:
 
@@ -449,7 +450,7 @@ For using the `gemma` executable as a command line tool, it may be useful to
 create an alias for gemma.cpp with arguments fully specified:
 
 ```sh
-alias gemma2b="~/gemma.cpp/build/gemma -- --tokenizer ~/gemma.cpp/build/tokenizer.spm --weights ~/gemma.cpp/build/gemma2-2b-it-sfp.sbs --verbosity 0"
+alias gemma2b="~/gemma.cpp/build/gemma --tokenizer ~/gemma.cpp/build/tokenizer.spm --weights ~/gemma.cpp/build/gemma2-2b-it-sfp.sbs --verbosity 0"
 ```
 
 Replace the above paths with your own paths to the model and tokenizer paths
