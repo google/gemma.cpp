@@ -11,10 +11,12 @@
 #include <vector>
 
 #include "gemma/flash_attention.h"
+#include "gemma/flash_attention_arm_opts.h"
 #include "gemma/kv_cache.h"
 #include "util/basics.h"
 #include "util/threading_context.h"
 #include "hwy/base.h"
+#include "hwy/cache_control.h"
 
 #endif  // THIRD_PARTY_GEMMA_CPP_GEMMA_FLASH_ATTENTION_ARM_INL_H_
 
@@ -313,8 +315,20 @@ HWY_INLINE V ConcatUpperUpper_VLA(DF df, V q1, V q0) {
   return hn::BitCast(df, interleaved);
 }
 
+// Loads BF16 elements from a possibly byte-aligned pointer. Loading via
+// `LoadNonElementAligned` avoids forming a misaligned `bfloat16_t*`, whose
+// member access (`&p->bits`) inside Highway's BF16 LoadU traps under UBSan
+// alignment checks.
+template <class DBF>
+HWY_INLINE hn::Vec<DBF> LoadUnalignedBF16(DBF dbf,
+                                          const int8_t* HWY_RESTRICT ptr) {
+  static_assert(hwy::IsSame<hn::TFromD<DBF>, hwy::bfloat16_t>());
+  return LoadNonElementAligned(dbf, ptr, /*offset_in_packed=*/0);
+}
+
 struct GroupInfo {
-  const hwy::bfloat16_t* v_scales;
+  // Byte pointer to BF16 V scales; KV tiles may be only byte-aligned.
+  const int8_t* v_scales;
   const int8_t* v_tile_base;
   size_t token_in_tile;
 };
@@ -370,7 +384,8 @@ HWY_INLINE void QuantizeAndPackSoftmaxProbs(
     // v_scale, and find max
     for (size_t g = 0; g < num_groups; ++g) {
       const auto& gi = group_infos[g];
-      const VBF8 v_scale_bf16 = hn::LoadU(dbf8, gi.v_scales + gi.token_in_tile);
+      const VBF8 v_scale_bf16 = LoadUnalignedBF16(
+          dbf8, gi.v_scales + gi.token_in_tile * sizeof(hwy::bfloat16_t));
       const VF4 v_scale_f_lo = hn::PromoteLowerTo(df_4, v_scale_bf16);
       const VF4 v_scale_f_hi = hn::PromoteUpperTo(df_4, v_scale_bf16);
 
@@ -433,6 +448,25 @@ HWY_INLINE void QuantizeAndPackSoftmaxProbs(
   }
 }
 
+// Scales the old accumulator values in `att_out`.
+HWY_INLINE void ScaleAttOutQueriesInt8(size_t q_base_idx, size_t num_queries,
+                                       size_t qkv_dim,
+                                       const float* HWY_RESTRICT scales_old,
+                                       float* HWY_RESTRICT att_out,
+                                       size_t att_out_stride) {
+  using DF4 = hn::Full128<float>;
+  const DF4 df4;
+  using VF4 = hn::Vec<DF4>;
+  for (size_t q = 0; q < num_queries; ++q) {
+    float* HWY_RESTRICT out = att_out + (q_base_idx + q) * att_out_stride;
+    const VF4 s = hn::Set(df4, scales_old[q]);
+    for (size_t d = 0; d < qkv_dim; d += 4) {
+      const VF4 old = hn::LoadU(df4, out + d);
+      hn::StoreU(hn::Mul(old, s), df4, out + d);
+    }
+  }
+}
+
 template <int kNumQueries>
 HWY_INLINE void TileFlashAttentionSVBlockInt8(
     size_t q_base_idx, size_t qkv_dim, const float* HWY_RESTRICT scales_old,
@@ -457,14 +491,8 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
   using VF4 = hn::Vec<DF4>;
 
   // 1. Scale the old accumulator values in att_out
-  for (size_t q = 0; q < kNumQueries; ++q) {
-    float* HWY_RESTRICT out = att_out + (q_base_idx + q) * att_out_stride;
-    const VF4 s = hn::Set(df4, scales_old[q]);
-    for (size_t d = 0; d < qkv_dim; d += 4) {
-      const VF4 old = hn::LoadU(df4, out + d);
-      hn::StoreU(hn::Mul(old, s), df4, out + d);
-    }
-  }
+  ScaleAttOutQueriesInt8(q_base_idx, kNumQueries, qkv_dim, scales_old, att_out,
+                         att_out_stride);
 
   // 2. Loop over channel groups (each group has 8 channels)
   for (size_t ch_base = 0; ch_base < qkv_dim; ch_base += 8) {
@@ -835,12 +863,9 @@ HWY_INLINE void TileFlashAttentionSVBlock(
 }
 
 template <class DF, class VF = hn::Vec<DF>>
-HWY_INLINE void UpdateOnlineSoftmaxSingleQuery(
-    DF df, float* HWY_RESTRICT q_logits, size_t actual_block_size,
-    size_t q,  // global query index
-    float* HWY_RESTRICT max_logits, float* HWY_RESTRICT exp_denominator_sums,
-    size_t q_offset,  // local query index in the group (0..7)
-    float* HWY_RESTRICT scales_old, float* HWY_RESTRICT q_scales_new) {
+HWY_INLINE float FindBlockMaxSingleQuery(DF df,
+                                         const float* HWY_RESTRICT q_logits,
+                                         size_t actual_block_size) {
   float block_max = kMaskedLogitVal;
   VF v_max0 = hn::Set(df, block_max);
   VF v_max1 = v_max0;
@@ -868,8 +893,17 @@ HWY_INLINE void UpdateOnlineSoftmaxSingleQuery(
         hn::IfThenElse(mask, v_logits, hn::Set(df, kMaskedLogitVal));
     v_max0 = hn::Max(v_max0, masked_logits);
   }
-  block_max = std::max(block_max, hn::ReduceMax(df, v_max0));
+  return std::max(block_max, hn::ReduceMax(df, v_max0));
+}
 
+template <class DF, class VF = hn::Vec<DF>>
+HWY_INLINE void UpdateOnlineSoftmaxSingleQuery(
+    DF df, float* HWY_RESTRICT q_logits, size_t actual_block_size,
+    size_t q,         // global query index
+    float block_max,  // maximum of `q_logits`
+    float* HWY_RESTRICT max_logits, float* HWY_RESTRICT exp_denominator_sums,
+    size_t q_offset,  // local query index in the group (0..7)
+    float* HWY_RESTRICT scales_old, float* HWY_RESTRICT q_scales_new) {
   float old_m = max_logits[q];
   float old_sum = exp_denominator_sums[q];
   float new_m = std::max(old_m, block_max);
@@ -881,7 +915,9 @@ HWY_INLINE void UpdateOnlineSoftmaxSingleQuery(
   VF v_sum3 = hn::Zero(df);
   VF v_new_m = hn::Set(df, new_m);
 
-  t = 0;
+  size_t t = 0;
+  const size_t L_f = hn::Lanes(df);
+  const size_t unroll_step = 4 * L_f;
   for (; t + unroll_step <= actual_block_size; t += unroll_step) {
     VF v_logits0 = hn::LoadU(df, q_logits + t);
     VF v_logits1 = hn::LoadU(df, q_logits + t + L_f);
@@ -938,6 +974,409 @@ HWY_INLINE void UpdateOnlineSoftmaxSingleQuery(
   exp_denominator_sums[q] = new_sum;
 }
 
+// The int8 kernels below are alternatives to the ones above, selected by
+// `ArmInt8FlashAttentionOpts`. They are bit-exact with them.
+
+// Computes the logits of `kNumQueries` queries for one 32-token K tile
+// starting at `tile_pos` (a multiple of `KVCache::kTileSize`), processing
+// `sub_count` sub-tiles of `kBf16Lanes` tokens, and raises `block_max` to their
+// per-query maximum. Caller must pre-fill `softmax_buf` with `kMaskedLogitVal`
+// because fully-masked sub-tiles are skipped. `kHasSoftCap` is a template
+// argument because calls to tanh in the loop force register spills, even if
+// they are skipped at runtime.
+template <size_t kNumQueries, size_t kRegBytes, bool kHasSoftCap>
+HWY_INLINE void QKTile32QueryGroupInt8Opt(
+    size_t tile_pos, size_t sub_count, size_t qkv_dim,
+    const int8_t* HWY_RESTRICT q_group, const float* HWY_RESTRICT q_scales,
+    const int8_t* HWY_RESTRICT tile_base, float att_cap, float one_over_cap,
+    size_t min_start, size_t max_start, size_t min_last, size_t max_last,
+    const size_t* HWY_RESTRICT start_pos, const size_t* HWY_RESTRICT last_pos,
+    float* HWY_RESTRICT softmax_buf, float* HWY_RESTRICT block_max) {
+  static_assert(kNumQueries >= 1 && kNumQueries <= 8);
+  static_assert(kRegBytes == 16 || kRegBytes == 32 || kRegBytes == 64);
+  using BF16 = hwy::bfloat16_t;
+  using DF = hn::CappedTag<float, kRegBytes / sizeof(float)>;
+  using DBF = hn::Repartition<BF16, DF>;
+  using DU = hn::Repartition<uint32_t, DF>;
+  using DI32 = hn::Repartition<int32_t, DF>;
+  using DI8 = hn::Repartition<int8_t, DF>;
+  const DF df;
+  const DBF dbf;
+  const DU du;
+  const DI32 di32;
+  const DI8 di8;
+  using VF = hn::Vec<DF>;
+  using VI32 = hn::Vec<DI32>;
+  using VI8 = hn::Vec<DI8>;
+  using VBF = hn::Vec<DBF>;
+
+  constexpr size_t kBf16Lanes = kRegBytes / sizeof(BF16);
+  constexpr size_t kTileSize = KVCache::kTileSize;
+  constexpr size_t kBlockSize = kArmBlockSizeInt8;
+  constexpr size_t kChannelsPerGroup = 8;
+  constexpr size_t kKGroupBytes = kChannelsPerGroup * kTileSize;
+
+  HWY_DASSERT(tile_pos % kTileSize == 0);
+  // KV tiles may be only byte-aligned.
+  const int8_t* HWY_RESTRICT k_scales = tile_base + 2 * qkv_dim * kTileSize;
+
+  const VF v_masked = hn::Set(df, kMaskedLogitVal);
+  VF max0 = v_masked, max1 = v_masked, max2 = v_masked, max3 = v_masked;
+  VF max4 = v_masked, max5 = v_masked, max6 = v_masked, max7 = v_masked;
+
+  for (size_t sub = 0; sub < sub_count; ++sub) {
+    const size_t current_pos = tile_pos + sub * kBf16Lanes;
+    // The caller filled `softmax_buf` with kMaskedLogitVal.
+    if (current_pos + kBf16Lanes <= min_start || current_pos > max_last) {
+      continue;
+    }
+
+    VI32 acc00 = hn::Zero(di32), acc01 = hn::Zero(di32), acc02 = hn::Zero(di32),
+         acc03 = hn::Zero(di32);
+    VI32 acc10 = hn::Zero(di32), acc11 = hn::Zero(di32), acc12 = hn::Zero(di32),
+         acc13 = hn::Zero(di32);
+    VI32 acc20 = hn::Zero(di32), acc21 = hn::Zero(di32), acc22 = hn::Zero(di32),
+         acc23 = hn::Zero(di32);
+    VI32 acc30 = hn::Zero(di32), acc31 = hn::Zero(di32), acc32 = hn::Zero(di32),
+         acc33 = hn::Zero(di32);
+
+    const int8_t* HWY_RESTRICT k_ptr =
+        tile_base + sub * (kBf16Lanes * kChannelsPerGroup);
+    for (size_t ch_base = 0; ch_base < qkv_dim; ch_base += kChannelsPerGroup) {
+      const VI8 B0 = hn::LoadU(di8, k_ptr + 0 * kRegBytes);
+      const VI8 B1 = hn::LoadU(di8, k_ptr + 1 * kRegBytes);
+      const VI8 B2 = hn::LoadU(di8, k_ptr + 2 * kRegBytes);
+      const VI8 B3 = hn::LoadU(di8, k_ptr + 3 * kRegBytes);
+      k_ptr += kKGroupBytes;
+
+      auto load_A = [&](size_t idx) HWY_ATTR {
+        return LoadAndDuplicateQueries<kRegBytes>(
+            di8, q_group + idx * 2 * qkv_dim + ch_base * 2);
+      };
+      Accumulate4x4Grid<static_cast<int>(kNumQueries)>(
+          di32, load_A, B0, B1, B2, B3, acc00, acc01, acc02, acc03, acc10,
+          acc11, acc12, acc13, acc20, acc21, acc22, acc23, acc30, acc31, acc32,
+          acc33);
+    }
+
+    const VBF k_scales_bf16 =
+        LoadUnalignedBF16(dbf, k_scales + sub * kBf16Lanes * sizeof(BF16));
+    const VF k_scales_lo = hn::PromoteLowerTo(df, k_scales_bf16);
+    const VF k_scales_hi = hn::PromoteUpperTo(df, k_scales_bf16);
+
+    // Each 128-bit block of an accumulator holds two tokens of the even query,
+    // then the same two tokens of the odd query. ConcatLowerLower_VLA collects
+    // even-query tokens across blocks into `even_lo` / `even_hi` in token order
+    // (lower half / upper half of `sub`); ConcatUpperUpper_VLA does the same
+    // for the odd query into `odd_lo` / `odd_hi`.
+    auto unpack_and_scale = [&](size_t pair, VI32 acc0, VI32 acc1, VI32 acc2,
+                                VI32 acc3, VF& even_lo, VF& even_hi, VF& odd_lo,
+                                VF& odd_hi) HWY_ATTR {
+      const VF q_scale_even = hn::Set(df, q_scales[2 * pair]);
+      const VF q_scale_odd = (2 * pair + 1 < kNumQueries)
+                                 ? hn::Set(df, q_scales[2 * pair + 1])
+                                 : hn::Zero(df);
+      const VF c0 = hn::ConvertTo(df, acc0);
+      const VF c1 = hn::ConvertTo(df, acc1);
+      const VF c2 = hn::ConvertTo(df, acc2);
+      const VF c3 = hn::ConvertTo(df, acc3);
+      even_lo = hn::Mul(ConcatLowerLower_VLA(df, c1, c0),
+                        hn::Mul(q_scale_even, k_scales_lo));
+      odd_lo = hn::Mul(ConcatUpperUpper_VLA(df, c1, c0),
+                       hn::Mul(q_scale_odd, k_scales_lo));
+      even_hi = hn::Mul(ConcatLowerLower_VLA(df, c3, c2),
+                        hn::Mul(q_scale_even, k_scales_hi));
+      odd_hi = hn::Mul(ConcatUpperUpper_VLA(df, c3, c2),
+                       hn::Mul(q_scale_odd, k_scales_hi));
+    };
+
+    VF x0_0 = hn::Zero(df), x0_1 = hn::Zero(df), x1_0 = hn::Zero(df),
+       x1_1 = hn::Zero(df);
+    VF x2_0 = hn::Zero(df), x2_1 = hn::Zero(df), x3_0 = hn::Zero(df),
+       x3_1 = hn::Zero(df);
+    VF x4_0 = hn::Zero(df), x4_1 = hn::Zero(df), x5_0 = hn::Zero(df),
+       x5_1 = hn::Zero(df);
+    VF x6_0 = hn::Zero(df), x6_1 = hn::Zero(df), x7_0 = hn::Zero(df),
+       x7_1 = hn::Zero(df);
+
+    if constexpr (kNumQueries >= 1) {
+      unpack_and_scale(0, acc00, acc01, acc02, acc03, x0_0, x0_1, x1_0, x1_1);
+    }
+    if constexpr (kNumQueries >= 3) {
+      unpack_and_scale(1, acc10, acc11, acc12, acc13, x2_0, x2_1, x3_0, x3_1);
+    }
+    if constexpr (kNumQueries >= 5) {
+      unpack_and_scale(2, acc20, acc21, acc22, acc23, x4_0, x4_1, x5_0, x5_1);
+    }
+    if constexpr (kNumQueries >= 7) {
+      unpack_and_scale(3, acc30, acc31, acc32, acc33, x6_0, x6_1, x7_0, x7_1);
+    }
+
+    if constexpr (kHasSoftCap) {
+      constexpr size_t kFirstHalf = std::min(kNumQueries, size_t{4});
+      constexpr size_t kSecondHalf = kNumQueries - kFirstHalf;
+      ApplySoftCap<static_cast<int>(kFirstHalf * 2)>(df, att_cap, one_over_cap,
+                                                     x0_0, x0_1, x1_0, x1_1,
+                                                     x2_0, x2_1, x3_0, x3_1);
+      if constexpr (kNumQueries > 4) {
+        ApplySoftCap<static_cast<int>(kSecondHalf * 2)>(
+            df, att_cap, one_over_cap, x4_0, x4_1, x5_0, x5_1, x6_0, x6_1, x7_0,
+            x7_1);
+      }
+    }
+
+    if (current_pos < max_start || current_pos + kBf16Lanes - 1 > min_last) {
+      ApplyMasking<static_cast<int>(kNumQueries)>(
+          df, du, current_pos, start_pos, last_pos, x0_0, x0_1, x1_0, x1_1,
+          x2_0, x2_1, x3_0, x3_1, x4_0, x4_1, x5_0, x5_1, x6_0, x6_1, x7_0,
+          x7_1);
+    }
+
+    auto store_and_max = [&](size_t q, VF lo, VF hi, VF& max) HWY_ATTR {
+      float* HWY_RESTRICT dst = softmax_buf + q * kBlockSize + sub * kBf16Lanes;
+      hn::StoreU(lo, df, dst);
+      hn::StoreU(hi, df, dst + hn::Lanes(df));
+      max = hn::Max(max, hn::Max(lo, hi));
+    };
+    if constexpr (kNumQueries >= 1) store_and_max(0, x0_0, x0_1, max0);
+    if constexpr (kNumQueries >= 2) store_and_max(1, x1_0, x1_1, max1);
+    if constexpr (kNumQueries >= 3) store_and_max(2, x2_0, x2_1, max2);
+    if constexpr (kNumQueries >= 4) store_and_max(3, x3_0, x3_1, max3);
+    if constexpr (kNumQueries >= 5) store_and_max(4, x4_0, x4_1, max4);
+    if constexpr (kNumQueries >= 6) store_and_max(5, x5_0, x5_1, max5);
+    if constexpr (kNumQueries >= 7) store_and_max(6, x6_0, x6_1, max6);
+    if constexpr (kNumQueries >= 8) store_and_max(7, x7_0, x7_1, max7);
+  }
+
+  auto update_block_max = [&](size_t q, VF max) HWY_ATTR {
+    block_max[q] = std::max(block_max[q], hn::ReduceMax(df, max));
+  };
+  if constexpr (kNumQueries >= 1) update_block_max(0, max0);
+  if constexpr (kNumQueries >= 2) update_block_max(1, max1);
+  if constexpr (kNumQueries >= 3) update_block_max(2, max2);
+  if constexpr (kNumQueries >= 4) update_block_max(3, max3);
+  if constexpr (kNumQueries >= 5) update_block_max(4, max4);
+  if constexpr (kNumQueries >= 6) update_block_max(5, max5);
+  if constexpr (kNumQueries >= 7) update_block_max(6, max6);
+  if constexpr (kNumQueries >= 8) update_block_max(7, max7);
+}
+
+// Computes the logits of all queries for one block, one 32-token tile at a
+// time. Caller must pre-fill `softmax_buf` with `kMaskedLogitVal`; `block_max`
+// is initialized and receives the maximum logit of each query. Out-of-line
+// (`HWY_NOINLINE`) to keep the driver stack frame small and avoid register
+// pressure interfering with the baseline path.
+template <size_t kRegBytes, bool kHasSoftCap>
+HWY_NOINLINE void QKBlockInt8Tile32Opt(
+    size_t q_count, size_t qkv_dim, size_t position, size_t actual_steps,
+    const int8_t* HWY_RESTRICT q_base, const float* HWY_RESTRICT q_scales,
+    const int8_t* const* HWY_RESTRICT block_tiles, float att_cap,
+    float one_over_cap, hwy::Span<const size_t> start_pos_per_query,
+    hwy::Span<const size_t> last_pos_per_query,
+    hwy::Span<const size_t> min_start_pos_per_group,
+    hwy::Span<const size_t> max_start_pos_per_group,
+    hwy::Span<const size_t> min_last_pos_per_group,
+    hwy::Span<const size_t> max_last_pos_per_group,
+    float* HWY_RESTRICT softmax_buf, float* HWY_RESTRICT block_max) {
+  constexpr size_t kBf16Lanes = kRegBytes / sizeof(hwy::bfloat16_t);
+  constexpr size_t kStepsPerTile = KVCache::kTileSize / kBf16Lanes;
+  constexpr size_t kNumQueriesPerGroup = 8;
+  HWY_DASSERT(min_start_pos_per_group.size() ==
+              hwy::DivCeil(q_count, kNumQueriesPerGroup));
+
+  std::fill(block_max, block_max + q_count, kMaskedLogitVal);
+  for (size_t step = 0; step < actual_steps; step += kStepsPerTile) {
+    const size_t sub_count = std::min(kStepsPerTile, actual_steps - step);
+    const size_t tile_offset = step * kBf16Lanes;
+
+    auto run_group = [&]<size_t kNumQueries>(size_t q) HWY_ATTR {
+      const size_t group = q / kNumQueriesPerGroup;
+      QKTile32QueryGroupInt8Opt<kNumQueries, kRegBytes, kHasSoftCap>(
+          position + tile_offset, sub_count, qkv_dim, q_base + q * qkv_dim,
+          q_scales + q, block_tiles[step / kStepsPerTile], att_cap,
+          one_over_cap, min_start_pos_per_group[group],
+          max_start_pos_per_group[group], min_last_pos_per_group[group],
+          max_last_pos_per_group[group], start_pos_per_query.data() + q,
+          last_pos_per_query.data() + q,
+          softmax_buf + q * kArmBlockSizeInt8 + tile_offset, block_max + q);
+    };
+
+    size_t q = 0;
+    for (; q + 8 <= q_count; q += 8) {
+      run_group.template operator()<8>(q);
+    }
+    if (q + 4 <= q_count) {
+      run_group.template operator()<4>(q);
+      q += 4;
+    }
+    if (q + 2 <= q_count) {
+      run_group.template operator()<2>(q);
+      q += 2;
+    }
+    if (q < q_count) {
+      run_group.template operator()<1>(q);
+    }
+  }
+}
+
+// `TileFlashAttentionSVBlockInt8` for one group of 8 channels, if the V of all
+// tiles in the block are `kv_tile_stride_bytes` apart. This replaces the
+// pointer lookup per 8 tokens and allows prefetching the next tiles.
+template <size_t kNumQueryPairs>
+HWY_INLINE void TileFlashAttentionSVChannelGroupInt8ContiguousOpt(
+    size_t q_base_idx, size_t actual_q_count, size_t ch_base,
+    float* HWY_RESTRICT att_out, size_t att_out_stride,
+    const int8_t* HWY_RESTRICT v_block_base, size_t kv_tile_stride_bytes,
+    size_t num_groups, const uint8_t* HWY_RESTRICT q_weights_pre,
+    const float* HWY_RESTRICT w_scales_pre) {
+  using DI8 = hn::Full128<int8_t>;
+  const DI8 di8;
+  using VI8 = hn::Vec<DI8>;
+  const hn::Full128<uint8_t> du8;
+  using DI32 = hn::Full128<int32_t>;
+  const DI32 di32;
+  using VI32 = hn::Vec<DI32>;
+  using DF4 = hn::Full128<float>;
+  const DF4 df4;
+  using VF4 = hn::Vec<DF4>;
+
+  static_assert(kNumQueryPairs >= 1 && kNumQueryPairs <= 4);
+  constexpr size_t kTileSize = KVCache::kTileSize;
+  constexpr size_t kGroupsPerTile = kTileSize / 8;
+  static_assert(kGroupsPerTile == 4);
+  // Bytes of V per 8 tokens, and of Q weights (4 query pairs) per 8 tokens.
+  constexpr size_t kVBytes = 8 * 8;
+  constexpr size_t kQWeightBytes = 4 * 16;
+  // Measured on Arm Neoverse V2 to hide L2/DRAM tile fetch latency across the
+  // 4-group unrolled tile body.
+  constexpr size_t kPrefetchTiles = 2;
+
+  VI32 acc00 = hn::Zero(di32), acc01 = hn::Zero(di32), acc02 = hn::Zero(di32),
+       acc03 = hn::Zero(di32);
+  VI32 acc10 = hn::Zero(di32), acc11 = hn::Zero(di32), acc12 = hn::Zero(di32),
+       acc13 = hn::Zero(di32);
+  VI32 acc20 = hn::Zero(di32), acc21 = hn::Zero(di32), acc22 = hn::Zero(di32),
+       acc23 = hn::Zero(di32);
+  VI32 acc30 = hn::Zero(di32), acc31 = hn::Zero(di32), acc32 = hn::Zero(di32),
+       acc33 = hn::Zero(di32);
+
+  auto accumulate = [&](const int8_t* HWY_RESTRICT v,
+                        const uint8_t* HWY_RESTRICT q_weights) HWY_ATTR {
+    const VI8 B0 = hn::LoadU(di8, v + 0 * 16);
+    const VI8 B1 = hn::LoadU(di8, v + 1 * 16);
+    const VI8 B2 = hn::LoadU(di8, v + 2 * 16);
+    const VI8 B3 = hn::LoadU(di8, v + 3 * 16);
+    auto load_A = [&](size_t idx)
+                      HWY_ATTR { return hn::LoadU(du8, q_weights + idx * 16); };
+    Accumulate4x4Grid<static_cast<int>(kNumQueryPairs * 2)>(
+        di32, load_A, B0, B1, B2, B3, acc00, acc01, acc02, acc03, acc10, acc11,
+        acc12, acc13, acc20, acc21, acc22, acc23, acc30, acc31, acc32, acc33);
+  };
+  auto prefetch_tile = [](const int8_t* v) HWY_ATTR {
+    hwy::Prefetch(v + 0 * kVBytes);
+    hwy::Prefetch(v + 1 * kVBytes);
+    hwy::Prefetch(v + 2 * kVBytes);
+    hwy::Prefetch(v + 3 * kVBytes);
+  };
+
+  const int8_t* HWY_RESTRICT v_ch_base = v_block_base + ch_base * kTileSize;
+  const size_t num_full_tiles = num_groups / kGroupsPerTile;
+  if (num_full_tiles >= 1) prefetch_tile(v_ch_base);
+  if (num_full_tiles >= 2) prefetch_tile(v_ch_base + kv_tile_stride_bytes);
+  for (size_t tile_idx = 0; tile_idx < num_full_tiles; ++tile_idx) {
+    const int8_t* HWY_RESTRICT v_ptr =
+        v_ch_base + tile_idx * kv_tile_stride_bytes;
+    const uint8_t* HWY_RESTRICT q_w_ptr =
+        q_weights_pre + tile_idx * (kGroupsPerTile * kQWeightBytes);
+    if (tile_idx + kPrefetchTiles < num_full_tiles) {
+      prefetch_tile(v_ptr + kPrefetchTiles * kv_tile_stride_bytes);
+    }
+    accumulate(v_ptr + 0 * kVBytes, q_w_ptr + 0 * kQWeightBytes);
+    accumulate(v_ptr + 1 * kVBytes, q_w_ptr + 1 * kQWeightBytes);
+    accumulate(v_ptr + 2 * kVBytes, q_w_ptr + 2 * kQWeightBytes);
+    accumulate(v_ptr + 3 * kVBytes, q_w_ptr + 3 * kQWeightBytes);
+  }
+  const size_t rem_groups = num_groups % kGroupsPerTile;
+  if (rem_groups > 0) {
+    const int8_t* HWY_RESTRICT v_ptr =
+        v_ch_base + num_full_tiles * kv_tile_stride_bytes;
+    const uint8_t* HWY_RESTRICT q_w_ptr =
+        q_weights_pre + num_full_tiles * (kGroupsPerTile * kQWeightBytes);
+    for (size_t g = 0; g < rem_groups; ++g) {
+      accumulate(v_ptr + g * kVBytes, q_w_ptr + g * kQWeightBytes);
+    }
+  }
+
+  auto dequant_and_store = [&](size_t pair, VI32 acc0, VI32 acc1, VI32 acc2,
+                               VI32 acc3) HWY_ATTR {
+    const size_t q0 = pair * 2;
+    const size_t q1 = q0 + 1;
+    const bool has_q1 = q1 < actual_q_count;
+
+    // {scale0, scale0, scale1, scale1}
+    const VF4 scale = hn::ConcatLowerLower(
+        df4, hn::Set(df4, has_q1 ? w_scales_pre[q1] : 0.0f),
+        hn::Set(df4, w_scales_pre[q0]));
+    const VF4 c0 = hn::Mul(hn::ConvertTo(df4, acc0), scale);
+    const VF4 c1 = hn::Mul(hn::ConvertTo(df4, acc1), scale);
+    const VF4 c2 = hn::Mul(hn::ConvertTo(df4, acc2), scale);
+    const VF4 c3 = hn::Mul(hn::ConvertTo(df4, acc3), scale);
+
+    // The lower half of each vector belongs to q0, the upper half to q1.
+    auto add_to_row = [&](size_t q, VF4 lo, VF4 hi) HWY_ATTR {
+      float* HWY_RESTRICT out =
+          att_out + (q_base_idx + q) * att_out_stride + ch_base;
+      const VF4 cur_lo = hn::LoadU(df4, out + 0);
+      const VF4 cur_hi = hn::LoadU(df4, out + 4);
+      hn::StoreU(hn::Add(cur_lo, lo), df4, out + 0);
+      hn::StoreU(hn::Add(cur_hi, hi), df4, out + 4);
+    };
+    add_to_row(q0, hn::ConcatLowerLower(df4, c1, c0),
+               hn::ConcatLowerLower(df4, c3, c2));
+    if (has_q1) {
+      add_to_row(q1, hn::ConcatUpperUpper(df4, c1, c0),
+                 hn::ConcatUpperUpper(df4, c3, c2));
+    }
+  };
+
+  if constexpr (kNumQueryPairs >= 1) {
+    dequant_and_store(0, acc00, acc01, acc02, acc03);
+  }
+  if constexpr (kNumQueryPairs >= 2) {
+    dequant_and_store(1, acc10, acc11, acc12, acc13);
+  }
+  if constexpr (kNumQueryPairs >= 3) {
+    dequant_and_store(2, acc20, acc21, acc22, acc23);
+  }
+  if constexpr (kNumQueryPairs >= 4) {
+    dequant_and_store(3, acc30, acc31, acc32, acc33);
+  }
+}
+
+// `kNumQueryPairs` must be `actual_q_count / 2`, rounded up. Out-of-line
+// (`HWY_NOINLINE`) to keep the driver stack frame small and avoid register
+// pressure interfering with the baseline path.
+template <size_t kNumQueryPairs>
+HWY_NOINLINE void TileFlashAttentionSVBlockInt8ContiguousOpt(
+    size_t q_base_idx, size_t actual_q_count, size_t qkv_dim,
+    const float* HWY_RESTRICT scales_old, float* HWY_RESTRICT att_out,
+    size_t att_out_stride, const int8_t* HWY_RESTRICT v_block_base,
+    size_t kv_tile_stride_bytes, size_t num_groups,
+    const uint8_t* HWY_RESTRICT q_weights_pre,
+    const float* HWY_RESTRICT w_scales_pre) {
+  static_assert(kNumQueryPairs >= 1 && kNumQueryPairs <= 4);
+  HWY_DASSERT(actual_q_count > 0 &&
+              hwy::DivCeil(actual_q_count, size_t{2}) == kNumQueryPairs);
+  ScaleAttOutQueriesInt8(q_base_idx, actual_q_count, qkv_dim, scales_old,
+                         att_out, att_out_stride);
+  for (size_t ch_base = 0; ch_base < qkv_dim; ch_base += 8) {
+    TileFlashAttentionSVChannelGroupInt8ContiguousOpt<kNumQueryPairs>(
+        q_base_idx, actual_q_count, ch_base, att_out, att_out_stride,
+        v_block_base, kv_tile_stride_bytes, num_groups, q_weights_pre,
+        w_scales_pre);
+  }
+}
+
 // Number of quantized packets per group of 8 tokens in the int8 path.
 constexpr size_t kNumQuantizedPackets = 4;
 // Number of weight scales the int8 path quantizes against.
@@ -950,19 +1389,20 @@ constexpr size_t kNumWeightScales = 8;
 //
 // Each buffer size is defined exactly once, here, and is used both to place the
 // buffer and to bound the span over it, so the two cannot drift apart.
-// `q_weights` and `w_scales` are only used by the int8 path and are empty
-// otherwise.
+// `q_weights` and `w_scales` are only used by the int8 path; `block_max` is
+// only allocated when `qk_tile32` is active.
 struct MatrixAccumulationWorkspaceLayout {
-  size_t softmax_count, q_weights_count, w_scales_count;
-  size_t softmax_offset, q_weights_offset, w_scales_offset;
+  size_t softmax_count, q_weights_count, w_scales_count, block_max_count;
+  size_t softmax_offset, q_weights_offset, w_scales_offset, block_max_offset;
   size_t total_bytes;
 
   constexpr MatrixAccumulationWorkspaceLayout(size_t q_count, size_t block_size,
-                                              bool is_int8)
+                                              bool is_int8, bool need_block_max)
       : softmax_count(q_count * block_size),
         q_weights_count(is_int8 ? (block_size / 8) * kNumQuantizedPackets * 16
                                 : 0),
         w_scales_count(is_int8 ? kNumWeightScales : 0),
+        block_max_count(need_block_max ? q_count : 0),
         softmax_offset(0),
         q_weights_offset(
             softmax_offset +
@@ -970,12 +1410,17 @@ struct MatrixAccumulationWorkspaceLayout {
         w_scales_offset(
             q_weights_offset +
             hwy::RoundUpTo(q_weights_count * sizeof(uint8_t), HWY_ALIGNMENT)),
-        total_bytes(
+        block_max_offset(
             w_scales_offset +
-            hwy::RoundUpTo(w_scales_count * sizeof(float), HWY_ALIGNMENT)) {}
+            hwy::RoundUpTo(w_scales_count * sizeof(float), HWY_ALIGNMENT)),
+        total_bytes(
+            block_max_offset +
+            hwy::RoundUpTo(block_max_count * sizeof(float), HWY_ALIGNMENT)) {}
 };
 
-template <size_t kRegBytes, class KV_T, class Q_T>
+// `kArmInt8Opts` compiles in the kernels selected by
+// `ArmInt8FlashAttentionOpts`.
+template <size_t kRegBytes, bool kArmInt8Opts, class KV_T, class Q_T>
 HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
     const hwy::Span<const MatPtrT<KV_T>> kvs, size_t q_count,
     const Q_T* HWY_RESTRICT q_base, hwy::Span<const float> q_scales,
@@ -1019,8 +1464,14 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
   const auto min_last_pos_per_group = preamble.min_last_pos_per_group;
   const auto max_last_pos_per_group = preamble.max_last_pos_per_group;
 
+  constexpr bool kUseOpts =
+      kArmInt8Opts && IsInt8<KV_T>() && hwy::IsSame<Q_T, int8_t>();
+  const ArmInt8FlashAttentionOpts opts =
+      kUseOpts ? GetArmInt8FlashAttentionOpts() : ArmInt8FlashAttentionOpts{};
+  const bool use_qk_tile32 = opts.qk_tile32;
+
   const MatrixAccumulationWorkspaceLayout layout(q_count, kBlockSize,
-                                                 IsInt8<KV_T>());
+                                                 IsInt8<KV_T>(), use_qk_tile32);
 
   // Use the pre-allocated per-worker workspace when available, resizing up if
   // needed; otherwise fall back to a local allocation.
@@ -1039,8 +1490,10 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
 
   // The workspace is reused across calls, so buffers that are read before being
   // fully written must be re-initialized here rather than relying on
-  // allocation-time initialization. `softmax_buf` is exempt: the main loop
-  // below refills it in its entirety before every use.
+  // allocation-time initialization. `softmax_buf` and `block_max_buf` are
+  // exempt: the main loop below refills `softmax_buf` before every use, and
+  // `QKBlockInt8Tile32Opt` initializes `block_max_buf` at the start of every
+  // block.
   //
   // att_out is the IN/OUT accumulator and is not part of the workspace.
 
@@ -1054,6 +1507,9 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
   hwy::Span<float> w_scales_buf(
       HWY_RCAST_ALIGNED(float*, raw_ptr + layout.w_scales_offset),
       layout.w_scales_count);
+  hwy::Span<float> block_max_buf(
+      HWY_RCAST_ALIGNED(float*, raw_ptr + layout.block_max_offset),
+      layout.block_max_count);
   if constexpr (IsInt8<KV_T>()) {
     hwy::ZeroBytes(q_weights_buf.data(), q_weights_buf.size());
     hwy::ZeroBytes(w_scales_buf.data(), w_scales_buf.size() * sizeof(float));
@@ -1077,9 +1533,14 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
         std::min(kBlockSize, hwy::RoundUpTo(remaining_tokens, kBf16Lanes));
     // Only the final block can be partial; it gathers just the tiles it uses.
     // Tiles past the end of `kvs` clamp to its last tile.
+    const size_t num_tiles = hwy::DivCeil(actual_block_size, kTileSize);
     GatherKVTiles(kvs, kv_chunk, kv_row,
-                  hwy::Span<const KV_T*>(
-                      block_tiles, hwy::DivCeil(actual_block_size, kTileSize)));
+                  hwy::Span<const KV_T*>(block_tiles, num_tiles));
+    // `kv_row` is now one past the last tile. All tiles are consecutive rows of
+    // that chunk if it has `num_tiles` rows before `kv_row` and none clamped.
+    HWY_MAYBE_UNUSED const bool use_sv_contiguous =
+        opts.sv_contiguous && kv_row >= num_tiles &&
+        kv_row <= kvs[kv_chunk].Rows();
 
     size_t actual_steps = actual_block_size / kBf16Lanes;
     const size_t num_groups = actual_block_size / 8;
@@ -1088,14 +1549,31 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
       for (size_t g = 0; g < num_groups; ++g) {
         const size_t token_in_block = g * 8;
         const size_t token_in_tile = token_in_block % kTileSize;
-        const int8_t* tile_base = HWY_RCAST_ALIGNED(
-            const int8_t*, block_tiles[token_in_block / kTileSize]);
+        const int8_t* tile_base = block_tiles[token_in_block / kTileSize];
         const int8_t* v_tile_base = tile_base + qkv_dim * kTileSize;
-        const BF16* scales =
-            HWY_RCAST_ALIGNED(const BF16*, v_tile_base + qkv_dim * kTileSize);
-        const BF16* v_scales = scales + kTileSize;
+        // KV tiles may be only byte-aligned; keep byte pointer to V scales.
+        const int8_t* v_scales =
+            v_tile_base + qkv_dim * kTileSize + kTileSize * sizeof(BF16);
 
         group_infos[g] = {v_scales, v_tile_base, token_in_tile};
+      }
+    }
+
+    if constexpr (kUseOpts) {
+      if (use_qk_tile32) {
+        auto run_qk = [&]<bool kHasSoftCap>() HWY_ATTR {
+          QKBlockInt8Tile32Opt<kRegBytes, kHasSoftCap>(
+              q_count, qkv_dim, position, actual_steps, q_base, q_scales.data(),
+              block_tiles, att_cap, one_over_cap, start_pos_per_query,
+              last_pos_per_query, min_start_pos_per_group,
+              max_start_pos_per_group, min_last_pos_per_group,
+              max_last_pos_per_group, softmax_buf.data(), block_max_buf.data());
+        };
+        if (att_cap > 0.0f) {
+          run_qk.template operator()<true>();
+        } else {
+          run_qk.template operator()<false>();
+        }
       }
     }
 
@@ -1180,12 +1658,12 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
 
       if constexpr (IsInt8<KV_T>()) {
         const size_t token_in_tile = current_pos % 32;
-        const BF16* microscaling_scales_k =
-            HWY_RCAST_ALIGNED(const BF16*,
-                              tile_base + 2 * qkv_dim * kTileSize) +
-            token_in_tile;
+        // KV tiles may be only byte-aligned.
+        const int8_t* microscaling_scales_k =
+            tile_base + 2 * qkv_dim * kTileSize + token_in_tile * sizeof(BF16);
 
-        const hn::Vec<DBF> v_sk_bf16 = hn::LoadU(dbf, microscaling_scales_k);
+        const hn::Vec<DBF> v_sk_bf16 =
+            LoadUnalignedBF16(dbf, microscaling_scales_k);
         const VF v_sk_f_lo = hn::PromoteLowerTo(df, v_sk_bf16);
         const VF v_sk_f_hi = hn::PromoteUpperTo(df, v_sk_bf16);
 
@@ -1256,35 +1734,37 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
       if constexpr (kNumQueries >= 8) store_logits(x_7_p_0, x_7_p_1, 7);
     };
 
-    for (size_t step_idx = 0; step_idx < actual_steps; ++step_idx) {
-      size_t query_idx = 0;
-      for (; query_idx + kNumQueriesPerLoop <= q_count;
-           query_idx += kNumQueriesPerLoop) {
-        inner_loop_qk.template operator()<kNumQueriesPerLoop>(query_idx,
-                                                              step_idx);
-      }
-      if (query_idx < q_count) {
-        size_t rem = q_count - query_idx;
-        if (rem >= 8) {
-          inner_loop_qk.template operator()<8>(query_idx, step_idx);
-          query_idx += 8;
-          rem -= 8;
+    if (!use_qk_tile32) {
+      for (size_t step_idx = 0; step_idx < actual_steps; ++step_idx) {
+        size_t query_idx = 0;
+        for (; query_idx + kNumQueriesPerLoop <= q_count;
+             query_idx += kNumQueriesPerLoop) {
+          inner_loop_qk.template operator()<kNumQueriesPerLoop>(query_idx,
+                                                                step_idx);
         }
-        if (rem >= 4) {
-          inner_loop_qk.template operator()<4>(query_idx, step_idx);
-          query_idx += 4;
-          rem -= 4;
-        }
-        switch (rem) {
-          case 1:
-            inner_loop_qk.template operator()<1>(query_idx, step_idx);
-            break;
-          case 2:
-            inner_loop_qk.template operator()<2>(query_idx, step_idx);
-            break;
-          case 3:
-            inner_loop_qk.template operator()<3>(query_idx, step_idx);
-            break;
+        if (query_idx < q_count) {
+          size_t rem = q_count - query_idx;
+          if (rem >= 8) {
+            inner_loop_qk.template operator()<8>(query_idx, step_idx);
+            query_idx += 8;
+            rem -= 8;
+          }
+          if (rem >= 4) {
+            inner_loop_qk.template operator()<4>(query_idx, step_idx);
+            query_idx += 4;
+            rem -= 4;
+          }
+          switch (rem) {
+            case 1:
+              inner_loop_qk.template operator()<1>(query_idx, step_idx);
+              break;
+            case 2:
+              inner_loop_qk.template operator()<2>(query_idx, step_idx);
+              break;
+            case 3:
+              inner_loop_qk.template operator()<3>(query_idx, step_idx);
+              break;
+          }
         }
       }
     }
@@ -1306,8 +1786,12 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
           continue;
         }
         float* q_logits = softmax_buf.data() + q * kBlockSize;
-        UpdateOnlineSoftmaxSingleQuery<decltype(df)>(
-            df, q_logits, actual_block_size, q, max_logits,
+        const float block_max =
+            use_qk_tile32
+                ? block_max_buf[q]
+                : FindBlockMaxSingleQuery(df, q_logits, actual_block_size);
+        UpdateOnlineSoftmaxSingleQuery(
+            df, q_logits, actual_block_size, q, block_max, max_logits,
             exp_denominator_sums, q_offset, scales_old, q_scales_new);
       }
       if constexpr (IsInt8<KV_T>()) {
@@ -1315,6 +1799,28 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
                                     actual_block_size, qkv_dim, q_scales_new,
                                     softmax_buf.data(), group_infos,
                                     q_weights_buf.data(), w_scales_buf.data());
+      }
+
+      if constexpr (kUseOpts) {
+        if (use_sv_contiguous) {
+          auto call_sv_contiguous = [&]<size_t kNumQueryPairs>() HWY_ATTR {
+            TileFlashAttentionSVBlockInt8ContiguousOpt<kNumQueryPairs>(
+                q_base_idx, actual_q_count, qkv_dim, scales_old, att_out.Row(0),
+                att_out.Stride(), block_tiles[0] + qkv_dim * kTileSize,
+                kvs[kv_chunk].Stride(), num_groups, q_weights_buf.data(),
+                w_scales_buf.data());
+          };
+          if (actual_q_count > 6) {
+            call_sv_contiguous.template operator()<4>();
+          } else if (actual_q_count > 4) {
+            call_sv_contiguous.template operator()<3>();
+          } else if (actual_q_count > 2) {
+            call_sv_contiguous.template operator()<2>();
+          } else {
+            call_sv_contiguous.template operator()<1>();
+          }
+          continue;
+        }
       }
 
       auto call_sv_block = [&]<int kNumQueries>() HWY_ATTR {
@@ -1357,7 +1863,9 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
   }
 }
 
-template <class KV_T, class Q_T>
+// By default, `ArmInt8FlashAttentionOpts` only has an effect on Arm, to avoid
+// growing the code for other architectures. Tests may override this.
+template <bool kArmInt8Opts = (HWY_ARCH_ARM_A64 != 0), class KV_T, class Q_T>
 HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16(
     const hwy::Span<const MatPtrT<KV_T>> kvs, size_t q_count,
     const Q_T* HWY_RESTRICT q_base, hwy::Span<const float> q_scales,
@@ -1371,21 +1879,25 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16(
 #if HWY_HAVE_CONSTEXPR_LANES
   constexpr size_t kRegBytes =
       hn::Lanes(hn::CappedTag<uint8_t, kMaxRegBytes>());
-  TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<kRegBytes, KV_T, Q_T>(
+  TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<kRegBytes, kArmInt8Opts,
+                                                       KV_T, Q_T>(
       kvs, q_count, q_base, q_scales, start_pos_per_query, last_pos_per_query,
       att_cap, att_out, exp_denominator_sums, max_logits, worker_workspace);
 #else
   const size_t reg_bytes = hn::Lanes(hn::CappedTag<uint8_t, kMaxRegBytes>());
   if (reg_bytes == 64) {
-    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<64, KV_T, Q_T>(
+    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<64, kArmInt8Opts, KV_T,
+                                                         Q_T>(
         kvs, q_count, q_base, q_scales, start_pos_per_query, last_pos_per_query,
         att_cap, att_out, exp_denominator_sums, max_logits, worker_workspace);
   } else if (reg_bytes == 32) {
-    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<32, KV_T, Q_T>(
+    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<32, kArmInt8Opts, KV_T,
+                                                         Q_T>(
         kvs, q_count, q_base, q_scales, start_pos_per_query, last_pos_per_query,
         att_cap, att_out, exp_denominator_sums, max_logits, worker_workspace);
   } else if (reg_bytes == 16) {
-    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<16, KV_T, Q_T>(
+    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl<16, kArmInt8Opts, KV_T,
+                                                         Q_T>(
         kvs, q_count, q_base, q_scales, start_pos_per_query, last_pos_per_query,
         att_cap, att_out, exp_denominator_sums, max_logits, worker_workspace);
   } else {

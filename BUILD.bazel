@@ -893,6 +893,7 @@ cc_library(
     hdrs = [
         "gemma/attention.h",
         "gemma/flash_attention.h",
+        "gemma/flash_attention_arm_opts.h",
     ],
     copts = select({
         ":gemma_onednn_brgemm": ["-fexceptions"],

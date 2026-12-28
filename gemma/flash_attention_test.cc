@@ -59,6 +59,8 @@
 #include "gemma/configs.h"
 #include "gemma/flash_attention.h"
 #include "gemma/flash_attention_amx-inl.h"
+#include "gemma/flash_attention_arm-inl.h"
+#include "gemma/flash_attention_arm_opts.h"
 #include "gemma/tiled_attention.h"
 #include "ops/ops-inl.h"
 #include "hwy/tests/test_util-inl.h"
@@ -1728,6 +1730,308 @@ void TestTiledFlashAttentionAMXInt8Fallback() {
       /*qkv_dim=*/64, TestDataDistribution::kGaussianWithOutliers);
 }
 
+// Sets the process-wide options during its lifetime.
+class ScopedArmInt8FlashAttentionOpts {
+ public:
+  explicit ScopedArmInt8FlashAttentionOpts(
+      const ArmInt8FlashAttentionOpts& opts)
+      : prev_(GetArmInt8FlashAttentionOpts()) {
+    SetArmInt8FlashAttentionOpts(opts);
+  }
+  ScopedArmInt8FlashAttentionOpts(const ScopedArmInt8FlashAttentionOpts&) =
+      delete;
+  ScopedArmInt8FlashAttentionOpts& operator=(
+      const ScopedArmInt8FlashAttentionOpts&) = delete;
+  ~ScopedArmInt8FlashAttentionOpts() { SetArmInt8FlashAttentionOpts(prev_); }
+
+ private:
+  const ArmInt8FlashAttentionOpts prev_;
+};
+
+// Inputs for running the int8 matrix accumulation kernel with different
+// `ArmInt8FlashAttentionOpts`, also on targets where they are off by default.
+struct ArmInt8OptsTestSetup {
+  struct Result {
+    MatStorageT<float> att_out;
+    std::vector<float> exp_sums;
+    std::vector<float> max_logits;
+  };
+
+  // The KV cache is split into chunks of `chunk_tiles` tiles, followed by one
+  // with the remaining tiles.
+  ArmInt8OptsTestSetup(
+      size_t num_queries, size_t qkv_dim, size_t seq_len,
+      std::vector<size_t> chunk_tiles = {},
+      TestDataDistribution dist = TestDataDistribution::kGaussian,
+      MatPadding kv_padding = MatPadding::kPacked)
+      : num_queries(num_queries),
+        qkv_dim(qkv_dim),
+        seq_len(seq_len),
+        q_i8(hwy::RoundUpTo(num_queries, 2) * qkv_dim),
+        q_scales(hwy::RoundUpTo(num_queries, 2)),
+        start_pos(num_queries, 0),
+        last_pos(num_queries, seq_len - 1) {
+    const gcpp::KVEncoding encoding = gcpp::KVEncoding::kInt8MatrixAccumulation;
+    size_t remaining = hwy::DivCeil(seq_len, gcpp::KVCache::kTileSize);
+    for (size_t num_tiles : chunk_tiles) remaining -= num_tiles;
+    chunk_tiles.push_back(remaining);
+    for (size_t num_tiles : chunk_tiles) {
+      kv.emplace_back(
+          "kv",
+          Extents2D(num_tiles, *gcpp::GetTileSizeBytes(encoding, qkv_dim)),
+          ctx.allocator, kv_padding);
+      PopulateTestKVCache(kv.back(), encoding, qkv_dim, dist);
+    }
+    const AlignedFloatVector q_f32 =
+        PopulateTestQueries(num_queries, qkv_dim, dist);
+    CompressAndQuantizeQueriesMatrixAccumulationInt8(
+        q_f32.data(), q_i8.data(), q_scales.data(), num_queries, qkv_dim);
+  }
+
+  // Ranges which start or end in different 512-token blocks, so that both, one
+  // or none of the queries in a pair are active.
+  void SetMixedRanges() {
+    const size_t end = seq_len - 1;
+    const size_t ranges[5][2] = {
+        {0, end}, {540, end}, {0, 480}, {500, 530}, {1024, end}};
+    for (size_t i = 0; i < num_queries; ++i) {
+      start_pos[i] = ranges[i % 5][0];
+      last_pos[i] = ranges[i % 5][1];
+    }
+  }
+
+  // Sets the K (`index` = 0) or V (`index` = 1) scales of the tokens in the
+  // first 512-token block to a repeating `pattern`.
+  void SetScales(size_t index, const std::vector<float>& pattern) {
+    constexpr size_t kTileSize = gcpp::KVCache::kTileSize;
+    for (size_t token = 0; token < kArmBlockSizeInt8; ++token) {
+      BF16* scales = HWY_RCAST_ALIGNED(
+          BF16*, kv[0].Row(token / kTileSize) + 2 * qkv_dim * kTileSize);
+      scales[index * kTileSize + token % kTileSize] =
+          hwy::ConvertScalarTo<BF16>(pattern[token % pattern.size()]);
+    }
+  }
+
+  // Copies KV chunks into odd (+1 byte) unaligned buffers to verify that KV
+  // tile scale loads do not rely on BF16 alignment.
+  void MakeUnalignedKv() {
+    unaligned_kv_bufs.clear();
+    unaligned_kv_views.clear();
+    unaligned_kv_bufs.reserve(kv.size());
+    unaligned_kv_views.reserve(kv.size());
+    for (const MatStorageT<int8_t>& chunk : kv) {
+      const size_t bytes = chunk.Rows() * chunk.Stride();
+      unaligned_kv_bufs.emplace_back(bytes + 1);
+      int8_t* dst = unaligned_kv_bufs.back().data() + 1;
+      hwy::CopyBytes(chunk.Row(0), dst, bytes);
+      MatPtrT<int8_t> view("kv_unaligned", chunk.Extents());
+      view.SetPtr(dst, chunk.Stride());
+      unaligned_kv_views.push_back(view);
+    }
+  }
+
+  void Run(hwy::Span<const size_t> starts, hwy::Span<const size_t> lasts,
+           MatPtrT<float>& att_out, float* exp_sums, float* max_logits,
+           hwy::AlignedVector<uint8_t>* workspace) const {
+    const bool use_unaligned = !unaligned_kv_views.empty();
+#if HWY_ARCH_ARM_A64
+    // Exercise the default-enabled dispatch path and cross-TU opts linkage.
+    const std::vector<MatPtr> kvs =
+        use_unaligned ? std::vector<MatPtr>(unaligned_kv_views.begin(),
+                                            unaligned_kv_views.end())
+                      : std::vector<MatPtr>(kv.begin(), kv.end());
+    DispatchTileFlashAttentionReturnExpSumsAndMaxLogitsMatrixAccumulationInt8(
+        hwy::Span<const MatPtr>(kvs.data(), kvs.size()), num_queries,
+        q_i8.data(), hwy::Span<const float>(q_scales.data(), num_queries),
+        starts, lasts, att_cap, att_out, exp_sums, max_logits, workspace);
+#else
+    const std::vector<MatPtrT<int8_t>> kvs =
+        use_unaligned ? unaligned_kv_views
+                      : std::vector<MatPtrT<int8_t>>(kv.begin(), kv.end());
+    TileFlashAttentionReturnExpSumsAndMaxLogitsBF16</*kArmInt8Opts=*/true>(
+        hwy::Span<const MatPtrT<int8_t>>(kvs.data(), kvs.size()), num_queries,
+        q_i8.data(), hwy::Span<const float>(q_scales.data(), num_queries),
+        starts, lasts, att_cap, att_out, exp_sums, max_logits, workspace);
+#endif
+  }
+
+  Result Run(const ArmInt8FlashAttentionOpts& opts) const {
+    const ScopedArmInt8FlashAttentionOpts scoped_opts(opts);
+    Result result{MatStorageT<float>("att_out", Extents2D(num_queries, qkv_dim),
+                                     ctx.allocator, MatPadding::kOdd),
+                  std::vector<float>(num_queries, 0.0f),
+                  std::vector<float>(
+                      num_queries, -std::numeric_limits<float>::max() / 2.0f)};
+    ZeroInit(result.att_out);
+    hwy::AlignedVector<uint8_t> workspace(size_t{1} << 20, 0xFF);  // NaN
+    Run(hwy::Span<const size_t>(start_pos), hwy::Span<const size_t>(last_pos),
+        result.att_out, result.exp_sums.data(), result.max_logits.data(),
+        use_workspace ? &workspace : nullptr);
+    return result;
+  }
+
+  void CheckChainedCalls(const ArmInt8FlashAttentionOpts& opts, float tol) {
+    const ScopedArmInt8FlashAttentionOpts scoped_opts(opts);
+    CheckChainedCallsMatchSingleCall(
+        [&](auto&&... args) HWY_ATTR { Run(args...); }, ctx, num_queries,
+        qkv_dim, hwy::Span<const size_t>(start_pos),
+        hwy::Span<const size_t>(last_pos),
+        /*num_chunks=*/3, "ArmInt8Opts", tol);
+  }
+
+  const size_t num_queries;
+  const size_t qkv_dim;
+  const size_t seq_len;
+  float att_cap = 0.0f;
+  bool use_workspace = true;
+  ThreadingArgs threading_args;
+  mutable ThreadingContext ctx{threading_args};
+  std::vector<MatStorageT<int8_t>> kv;
+  std::vector<std::vector<int8_t>> unaligned_kv_bufs;
+  std::vector<MatPtrT<int8_t>> unaligned_kv_views;
+  hwy::AlignedVector<int8_t> q_i8;
+  hwy::AlignedVector<float> q_scales;
+  std::vector<size_t> start_pos;
+  std::vector<size_t> last_pos;
+};
+
+// Checks that the bit-exact options do not change the results. +0 equals -0
+// because the order of `Max` may differ, and NaN equals NaN.
+void CheckArmInt8OptsBitExact(const char* name,
+                              const ArmInt8OptsTestSetup& setup) {
+  const ArmInt8OptsTestSetup::Result expected = setup.Run({});
+  for (const ArmInt8FlashAttentionOpts& opts :
+       {ArmInt8FlashAttentionOpts{.qk_tile32 = true},
+        ArmInt8FlashAttentionOpts{.sv_contiguous = true},
+        ArmInt8FlashAttentionOpts{.qk_tile32 = true, .sv_contiguous = true}}) {
+    const ArmInt8OptsTestSetup::Result actual = setup.Run(opts);
+    size_t num_different = 0;
+    const auto compare = [&](float a, float b) {
+      num_different += !(a == b || (std::isnan(a) && std::isnan(b)));
+    };
+    for (size_t q = 0; q < setup.num_queries; ++q) {
+      compare(expected.exp_sums[q], actual.exp_sums[q]);
+      compare(expected.max_logits[q], actual.max_logits[q]);
+      for (size_t i = 0; i < setup.qkv_dim; ++i) {
+        compare(expected.att_out.Row(q)[i], actual.att_out.Row(q)[i]);
+      }
+    }
+    EXPECT_EQ(num_different, size_t{0})
+        << name << " q=" << setup.num_queries << " start=" << setup.start_pos[0]
+        << " qk_tile32=" << opts.qk_tile32
+        << " sv_contiguous=" << opts.sv_contiguous;
+  }
+}
+
+void TestArmInt8OptsBitExact() {
+  if (hn::Lanes(hn::ScalableTag<BF16>()) > 32) {
+    GTEST_SKIP() << "MatrixAccumulation requires vectors of at most 512 bits.";
+  }
+
+  // Verify `SetArmInt8FlashAttentionOpts` updates both fields and restores them
+  // on scope exit so the bit-exact comparisons below cannot pass vacuously.
+  {
+    const ScopedArmInt8FlashAttentionOpts guard({.qk_tile32 = true});
+    EXPECT_TRUE(GetArmInt8FlashAttentionOpts().qk_tile32);
+    EXPECT_FALSE(GetArmInt8FlashAttentionOpts().sv_contiguous);
+  }
+  EXPECT_FALSE(GetArmInt8FlashAttentionOpts().qk_tile32);
+  EXPECT_FALSE(GetArmInt8FlashAttentionOpts().sv_contiguous);
+  {
+    const ScopedArmInt8FlashAttentionOpts guard(
+        {.qk_tile32 = true, .sv_contiguous = true});
+    EXPECT_TRUE(GetArmInt8FlashAttentionOpts().qk_tile32);
+    EXPECT_TRUE(GetArmInt8FlashAttentionOpts().sv_contiguous);
+  }
+  EXPECT_FALSE(GetArmInt8FlashAttentionOpts().qk_tile32);
+  EXPECT_FALSE(GetArmInt8FlashAttentionOpts().sv_contiguous);
+
+  CheckArmInt8OptsBitExact("d256", ArmInt8OptsTestSetup(24, 256, 1024));
+  CheckArmInt8OptsBitExact("q72", ArmInt8OptsTestSetup(72, 64, 1056));
+  // Short sequence (< 1 tile): exercises num_full_tiles == 0 and odd rem_groups
+  // (actual_block_size = 24, rem_groups = 3).
+  CheckArmInt8OptsBitExact("short seq_len 20",
+                           ArmInt8OptsTestSetup(10, 64, 20));
+  {
+    // Padded KV rows exercise kv_tile_stride_bytes > packed tile byte size.
+    ArmInt8OptsTestSetup setup(10, 64, 640, {}, TestDataDistribution::kGaussian,
+                               MatPadding::kOdd);
+    EXPECT_GT(setup.kv[0].Stride(), setup.kv[0].Cols());
+    CheckArmInt8OptsBitExact("strided kOdd KV chunks", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(37, 64, 1100, {},
+                               TestDataDistribution::kGaussianWithOutliers);
+    setup.att_cap = 30.0f;
+    setup.SetMixedRanges();
+    CheckArmInt8OptsBitExact("softcap, mixed ranges", setup);
+  }
+  {
+    // Of the four blocks, the first and third span two chunks. The second and
+    // the partial last one are inside a chunk, but do not start at its start.
+    ArmInt8OptsTestSetup setup(17, 64, 1696, {3, 40});
+    setup.SetMixedRanges();
+    CheckArmInt8OptsBitExact("split KV", setup);
+    setup.CheckChainedCalls({.qk_tile32 = true, .sv_contiguous = true}, 5e-3f);
+  }
+  for (size_t num_queries = 1; num_queries <= 13; ++num_queries) {
+    CheckArmInt8OptsBitExact("query count",
+                             ArmInt8OptsTestSetup(num_queries, 64, 576));
+  }
+  for (size_t start : {8, 16, 24}) {
+    ArmInt8OptsTestSetup setup(10, 64, 640);
+    setup.start_pos.assign(setup.num_queries, start);
+    CheckArmInt8OptsBitExact("start inside tile", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(10, 64, 1024);
+    setup.SetScales(/*index=*/1, {0.0f});
+    CheckArmInt8OptsBitExact("zero V scales", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(10, 64, 1024);
+    setup.att_cap = 30.0f;
+    setup.q_scales[0] = 0.0f;
+    setup.q_scales[3] *= -1.0f;
+    setup.SetScales(/*index=*/0, {0.0f, -0.02f, 0.02f});
+    CheckArmInt8OptsBitExact("zero and negative Q and K scales", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(10, 64, 1024);
+    setup.SetScales(/*index=*/1,
+                    {-1.5f, std::numeric_limits<float>::quiet_NaN(), 0.02f});
+    CheckArmInt8OptsBitExact("negative and NaN V scales", setup);
+  }
+  {
+    // Trailing tiles past the end of `kv` clamp to the last tile; the
+    // contiguous SV path must fall back instead of stepping past the chunk.
+    ArmInt8OptsTestSetup setup(10, 64, 576);
+    setup.last_pos.assign(setup.num_queries, 639);
+    CheckArmInt8OptsBitExact("clamped trailing tiles", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(10, 64, 640);
+    setup.use_workspace = false;
+    CheckArmInt8OptsBitExact("null worker_workspace", setup);
+  }
+  {
+    // Non-overlapping sliding windows emit {SIZE_MAX, 0} empty query ranges.
+    ArmInt8OptsTestSetup setup(10, 64, 640);
+    setup.start_pos[1] = std::numeric_limits<size_t>::max();
+    setup.last_pos[1] = 0;
+    setup.start_pos[4] = std::numeric_limits<size_t>::max();
+    setup.last_pos[4] = 0;
+    setup.start_pos[5] = std::numeric_limits<size_t>::max();
+    setup.last_pos[5] = 0;
+    CheckArmInt8OptsBitExact("empty query ranges", setup);
+  }
+  {
+    ArmInt8OptsTestSetup setup(10, 64, 640);
+    setup.MakeUnalignedKv();
+    CheckArmInt8OptsBitExact("unaligned +1-byte KV tiles", setup);
+  }
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -1765,6 +2069,7 @@ HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionInt8BF16);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionInt8Int16);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest,
                       TestTiledFlashAttentionInt8MatrixAccumulation);
+HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestArmInt8OptsBitExact);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest,
                       TestTiledFlashAttentionMixedQueryRanges);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionChainedCalls);
