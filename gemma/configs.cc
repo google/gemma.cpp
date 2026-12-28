@@ -387,7 +387,8 @@ static ModelConfig ConfigGemma3_27B_LM() {
   LayerConfig layer_config = LayerConfigGemma3_27B_LM(config.model_dim);
   config.num_layers = 62;
   config.layer_configs = {config.num_layers, layer_config};
-  config.query_scale = QueryScaleType::SqrtKeySize;
+  // query_pre_attn_scalar is 168 = model_dim / heads, not head_dim (128).
+  config.query_scale = QueryScaleType::SqrtModelDimDivNumHeads;
   // interleaved local / global attention
   config.attention_window_sizes = RepeatedAttentionWindowSizes<62, 6>(
       {1024, 1024, 1024, 1024, 1024, config.max_seq_len});

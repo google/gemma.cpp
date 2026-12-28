@@ -27,6 +27,7 @@
 #include <functional>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "gemma/activations.h"  // ChooseQueryScale
@@ -955,6 +956,23 @@ HWY_EXPORT_AND_TEST_P(OpsTest, TestSampleTopK);
 HWY_EXPORT_AND_TEST_P(OpsTest, TestTopK);
 HWY_EXPORT_AND_TEST_P(OpsTest, TestPackTokenAndProb);
 HWY_AFTER_TEST();
+
+// Query scale must equal 1/sqrt(query_pre_attn_scalar) from the reference
+// configs: 168 (= 5376 / 32) for Gemma 3 27B, and head_dim (256) otherwise.
+TEST(OpsTest, TestGemma3QueryScaleMatchesReference) {
+  const std::pair<Model, float> kExpected[] = {
+      {Model::GEMMA3_270M, 256.0f},  {Model::GEMMA3_1B, 256.0f},
+      {Model::GEMMA3_4B, 256.0f},    {Model::GEMMA3_4B_LM, 256.0f},
+      {Model::GEMMA3_12B, 256.0f},   {Model::GEMMA3_12B_LM, 256.0f},
+      {Model::GEMMA3_27B, 168.0f},   {Model::GEMMA3_27B_LM, 168.0f},
+  };
+  for (const auto& [model, query_pre_attn_scalar] : kExpected) {
+    const ModelConfig config(model, Type::kSFP, ChooseWrapping(model));
+    EXPECT_FLOAT_EQ(ChooseQueryScale(config),
+                    1.0f / sqrtf(query_pre_attn_scalar))
+        << config.display_name;
+  }
+}
 
 }  // namespace gcpp
 
