@@ -60,7 +60,7 @@ namespace HWY_NAMESPACE {
 // Defined per-target in gemma.cc (not in a public header): drives the full
 // prefill + decode loop, including the MTP speculative path when
 // runtime_config.use_mtp is set.
-void GenerateSingleT(const PromptTokens& prompt, size_t pos, size_t prefix_end,
+void GenerateSingleT(const PromptInput& prompt, size_t pos, size_t prefix_end,
                      const ModelConfig& config,
                      const RuntimeConfig& runtime_config,
                      const AesCtrEngine& engine, uint64_t rng_stream_base,

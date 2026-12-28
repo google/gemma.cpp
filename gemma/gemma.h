@@ -271,14 +271,14 @@ class Gemma {
   // incrementing it in the `*StreamFunc`, or setting to zero for single-turn.
   // All `Generate*` may be called concurrently if `env` and the
   // `ThreadingContext` it references are both distinct.
-  void Generate(const RuntimeConfig& runtime_config, const PromptTokens& prompt,
+  void Generate(const RuntimeConfig& runtime_config, const PromptInput& prompt,
                 size_t pos, KVCache& kv_cache, MatMulEnv& env,
                 TimingInfo& timing_info) const {
     Generate(runtime_config, prompt, pos, /*prefix_end=*/0, kv_cache, env,
              timing_info);
   }
   // For prefix-LM style attention, we can pass the end of the prefix.
-  void Generate(const RuntimeConfig& runtime_config, const PromptTokens& prompt,
+  void Generate(const RuntimeConfig& runtime_config, const PromptInput& prompt,
                 size_t pos, size_t prefix_end, KVCache& kv_cache,
                 MatMulEnv& env, TimingInfo& timing_info) const;
 
@@ -296,18 +296,17 @@ class Gemma {
 
   // Computes a normalized embedding for embedding models (e.g.
   // EMBEDDING_GEMMA2_LM, EMBEDDING_GEMMA2). Supports multimodal embeddings
-  // when `runtime_config.image_tokens` is set.
-  void ComputeEmbedding(const PromptTokens& prompt,
+  // when `input.image_tokens` is set.
+  void ComputeEmbedding(const PromptInput& input,
                         hwy::AlignedVector<float>& embedding,
                         MatMulEnv& env) const;
   void ComputeEmbedding(const RuntimeConfig& runtime_config,
-                        const PromptTokens& prompt,
+                        const PromptInput& input,
                         hwy::AlignedVector<float>& embedding,
                         MatMulEnv& env) const;
-  // Computes one text-only embedding per prompt (`runtime_config.image_tokens`
-  // must be nullptr). Prompts may differ in length. Their
-  // tokens pass through each layer together, which amortizes reading the
-  // weights over all prompts.
+  // Computes one text-only embedding per input (`input.image_tokens` must be
+  // nullptr). Prompts may differ in length. Their tokens pass through each
+  // layer together, which amortizes reading the weights over all prompts.
   // Prompts are sorted by length and grouped such that each layer sees at
   // most `kMaxBatchSize` rows; shorter prompts are padded to the longest in
   // their group, and the padding does not affect the embeddings. As for
@@ -315,7 +314,7 @@ class Gemma {
   // If `workspace` is non-null, its buffers are reused if large enough,
   // otherwise (re)allocated.
   void ComputeEmbeddings(const RuntimeConfig& runtime_config,
-                         hwy::Span<const PromptTokens> prompts,
+                         hwy::Span<const PromptInput> inputs,
                          std::vector<hwy::AlignedVector<float>>& embeddings,
                          MatMulEnv& env,
                          EmbeddingsWorkspace* workspace = nullptr) const;
