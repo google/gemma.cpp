@@ -206,7 +206,6 @@ int GemmaContext::GenerateInternal(const char* prompt_string,
     prompt = WrapAndTokenize(
         model.Tokenizer(), model.ChatTemplate(), model_config.wrapping,
         active_conversation->abs_pos, prompt_string, image_tokens.Rows());
-    runtime_config.image_tokens = &image_tokens;
     prompt_size = prompt.size();
     // The end of the prefix for prefix-LM style attention in Paligemma.
     // See Figure 2 of https://arxiv.org/abs/2407.07726.
@@ -231,9 +230,10 @@ int GemmaContext::GenerateInternal(const char* prompt_string,
   hwy::Span<const int> prompt_span(prompt.data(), prompt.size());
 
   // Pass the KVCache object by reference from the active conversation
-  model.Generate(runtime_config, prompt_span, active_conversation->abs_pos,
-                 prefix_end, *active_conversation->kv_cache, matmul_env,
-                 timing_info);
+  model.Generate(runtime_config,
+                 PromptInput(prompt_span, image_data ? &image_tokens : nullptr),
+                 active_conversation->abs_pos, prefix_end,
+                 *active_conversation->kv_cache, matmul_env, timing_info);
 
   // prepare for next turn
   if (!args.inference.multiturn ||
