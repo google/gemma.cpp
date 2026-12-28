@@ -386,6 +386,7 @@ set(GEMMA_TEST_FILES
   gemma/ffw_test.cc
   gemma/gemma_args_test.cc
   gemma/tensor_info_test.cc
+  gemma/tokenizer_test.cc
   gemma/weights_test.cc
   io/blob_store_test.cc
   io/fields_test.cc

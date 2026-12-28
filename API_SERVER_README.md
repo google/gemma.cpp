@@ -195,10 +195,24 @@ curl -X POST http://localhost:8080/v1beta/models/gemma3-4b:generateContent \
   -H "Content-Type: application/json" \
   -d '{
     "contents": [
-      {"parts": [{"text": "Hi, my name is Alice"}]},
-      {"parts": [{"text": "Hello Alice! Nice to meet you."}]},
-      {"parts": [{"text": "What is my name?"}]}
+      {"role": "user", "parts": [{"text": "Hi, my name is Alice"}]},
+      {"role": "model", "parts": [{"text": "Hello Alice! Nice to meet you."}]},
+      {"role": "user", "parts": [{"text": "What is my name?"}]}
     ]
+  }'
+```
+
+A `content` without a `role` counts as a user turn.
+
+Alternatively, pass the same `sessionId` with every request and send only the
+new message. The server then keeps the earlier turns in its KV cache:
+
+```bash
+curl -X POST http://localhost:8080/v1beta/models/gemma3-4b:generateContent \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "alice",
+    "contents": [{"role": "user", "parts": [{"text": "What is my name?"}]}]
   }'
 ```
 

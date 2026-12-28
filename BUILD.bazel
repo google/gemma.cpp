@@ -259,6 +259,20 @@ cc_test(
 )
 
 cc_test(
+    name = "tokenizer_test",
+    srcs = ["gemma/tokenizer_test.cc"],
+    data = [
+        "tokenizer/testdata/tokenizer.model",
+    ],
+    deps = [
+        ":configs",
+        ":tokenizer",
+        "@googletest//:gtest_main",  # buildcleaner: keep
+        "//io",
+    ],
+)
+
+cc_test(
     name = "sentencepiece_tokenizer_test",
     srcs = ["tokenizer/sentencepiece_tokenizer_test.cc"],
     data = [

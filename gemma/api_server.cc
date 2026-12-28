@@ -22,13 +22,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>  // NOLINT
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // HTTP server library
@@ -39,6 +42,7 @@
 // JSON library
 #include "gemma/gemma.h"
 #include "gemma/gemma_args.h"
+#include "gemma/tokenizer.h"
 #include "ops/matmul.h"
 #include "util/args.h"
 #include "hwy/base.h"
@@ -117,36 +121,34 @@ std::string GenerateSessionId() {
   return ss.str();
 }
 
-// Wraps messages with start_of_turn markers - handles both with and without
-// roles
-std::string WrapMessagesWithTurnMarkers(const json& contents) {
-  std::string prompt;
-
-  for (const auto& content : contents) {
-    if (content.contains("parts")) {
-      // Check if role is specified (public API format) or not (local format)
-      std::string role = content.value("role", "");
-
-      for (const auto& part : content["parts"]) {
-        if (part.contains("text")) {
-          std::string text = part["text"];
-
-          if (role == "user") {
-            prompt +=
-                "<start_of_turn>user\n" + text + "\n<start_of_turn>model\n";
-          } else if (role == "model") {
-            prompt += text + "\n";
-          } else if (role.empty()) {
-            // Local format without roles - for now, treat as user input
-            prompt +=
-                "<start_of_turn>user\n" + text + "\n<start_of_turn>model\n";
-          }
-        }
-      }
-    }
+// Returns the turns in `contents`. A missing role means user. Throws
+// `std::invalid_argument` if there is no text or the first turn is not from the
+// user.
+std::vector<ChatTurn> ParseTurns(const json& request) {
+  if (!request.contains("contents")) {
+    throw std::invalid_argument("Missing 'contents' field");
   }
 
-  return prompt;
+  std::vector<ChatTurn> turns;
+  for (const auto& content : request["contents"]) {
+    const std::string role = content.value("role", "user");
+    if (role != "user" && role != "model") continue;
+    if (!content.contains("parts")) continue;
+
+    ChatTurn turn{.is_model = role == "model"};
+    for (const auto& part : content["parts"]) {
+      if (part.contains("text")) turn.text += part["text"].get<std::string>();
+    }
+    if (!turn.text.empty()) turns.push_back(std::move(turn));
+  }
+
+  if (turns.empty()) {
+    throw std::invalid_argument("No text in 'contents'");
+  }
+  if (turns[0].is_model) {
+    throw std::invalid_argument("The first turn must have the role 'user'");
+  }
+  return turns;
 }
 
 // Parse generation config
@@ -212,104 +214,90 @@ json CreateAPIResponse(const std::string& text,
   return response;
 }
 
+json ErrorResponse(const std::string& message) {
+  return {{"error", {{"message", message}}}};
+}
+
+// Generates the reply to `turns`, calls `on_text` with the text of each token
+// and returns the usage metadata. Caller must hold `inference_mutex`.
+json GenerateReply(ServerState& state, ServerState::Session& session,
+                   const json& request, const std::vector<ChatTurn>& turns,
+                   const std::function<void(const std::string&)>& on_text) {
+  const Gemma& gemma = *state.gemma;
+  const std::vector<int> prompt =
+      WrapAndTokenize(gemma.Tokenizer(), gemma.ChatTemplate(),
+                      gemma.Config().wrapping, session.abs_pos, turns);
+
+  // `stream_token` is first called for each prompt token.
+  size_t num_streamed = 0;
+  RuntimeConfig runtime_config = ParseGenerationConfig(request, gemma.Config());
+  runtime_config.stream_token = [&](int token, float) {
+    const bool in_prompt = num_streamed < prompt.size();
+    ++num_streamed;
+    if (in_prompt || gemma.Config().IsEOS(token)) return true;
+
+    std::string token_text;
+    gemma.Tokenizer().Decode(std::vector<int>{token}, &token_text);
+    on_text(token_text);
+    return true;
+  };
+
+  TimingInfo timing_info = {.verbosity = 0};
+  gemma.Generate(runtime_config, prompt, session.abs_pos, /*prefix_end=*/0,
+                 *session.kv_cache, *state.env, timing_info);
+
+  // The last token is not in the KV cache. It is either EOS, which is not part
+  // of the dialog, or lost because we reached `max_generated_tokens`. The next
+  // turn starts in its place.
+  HWY_ASSERT(num_streamed >= prompt.size());
+  session.abs_pos += num_streamed - 1;
+
+  return {{"promptTokenCount", prompt.size()},
+          {"candidatesTokenCount", num_streamed - prompt.size()},
+          {"totalTokenCount", num_streamed}};
+}
+
 // Handle generateContent endpoint (non-streaming)
 void HandleGenerateContentNonStreaming(ServerState& state,
                                        const httplib::Request& req,
                                        httplib::Response& res) {
   std::shared_ptr<ServerState::Session> session;
   try {
-    json request = json::parse(req.body);
+    const json request = json::parse(req.body);
+    const std::vector<ChatTurn> turns = ParseTurns(request);
 
     // Get or create session (acquires sessions_mutex, then releases it).
-    std::string session_id = request.value("sessionId", GenerateSessionId());
-    session = state.GetOrCreateSession(session_id);
+    session = state.GetOrCreateSession(
+        request.value("sessionId", GenerateSessionId()));
 
-    // Extract prompt from API format
-    std::string prompt;
-    if (request.contains("contents")) {
-      prompt = WrapMessagesWithTurnMarkers(request["contents"]);
-    } else {
-      res.status = 400;
-      res.set_content(
-          json{{"error", {{"message", "Missing 'contents' field"}}}}.dump(),
-          "application/json");
-      return;
-    }
-
-    json response;
+    std::string output;
+    json usage;
     {
       // Lock for inference (after sessions_mutex is released).
       std::lock_guard<std::mutex> lock(state.inference_mutex);
-
-      // Set up runtime config
-      RuntimeConfig runtime_config =
-          ParseGenerationConfig(request, state.gemma->Config());
-
-      runtime_config.stream_token = [](int token, float) { return true; };
-
-      // Tokenize prompt
-      std::vector<int> tokens = WrapAndTokenize(
-          state.gemma->Tokenizer(), state.gemma->ChatTemplate(),
-          state.gemma->Config().wrapping, session->abs_pos, prompt);
-
-      // Run inference with KV cache
-      TimingInfo timing_info = {.verbosity = 0};
-      size_t prefix_end = 0;
-
-      // Temporarily redirect output to capture response
-      std::stringstream output;
-      runtime_config.stream_token = [&output, &state, &session, &tokens](
-                                        int token, float) {
-        // Skip prompt tokens
-        if (session->abs_pos < tokens.size()) {
-          session->abs_pos++;
-          return true;
-        }
-
-        session->abs_pos++;
-
-        // Check for EOS
-        if (state.gemma->Config().IsEOS(token)) {
-          return true;
-        }
-
-        // Decode token
-        std::string token_text;
-        state.gemma->Tokenizer().Decode(std::vector<int>{token}, &token_text);
-        output << token_text;
-
-        return true;
-      };
-
-      state.gemma->Generate(runtime_config, tokens, session->abs_pos,
-                            prefix_end, *session->kv_cache, *state.env,
-                            timing_info);
-
-      // Create response
-      response = CreateAPIResponse(output.str(), false);
-      response["usageMetadata"] = {
-          {"promptTokenCount", tokens.size()},
-          {"candidatesTokenCount", session->abs_pos - tokens.size()},
-          {"totalTokenCount", session->abs_pos}};
+      usage = GenerateReply(state, *session, request, turns,
+                            [&](const std::string& text) { output += text; });
     }
     state.TouchSession(session);
 
+    json response = CreateAPIResponse(output, false);
+    response["usageMetadata"] = usage;
     res.set_content(response.dump(), "application/json");
 
   } catch (const json::exception& e) {
     state.TouchSession(session);
     res.status = 400;
     res.set_content(
-        json{{"error",
-              {{"message", std::string("JSON parsing error: ") + e.what()}}}}
-            .dump(),
+        ErrorResponse(std::string("JSON parsing error: ") + e.what()).dump(),
         "application/json");
+  } catch (const std::invalid_argument& e) {
+    res.status = 400;
+    res.set_content(ErrorResponse(e.what()).dump(), "application/json");
   } catch (const std::exception& e) {
     state.TouchSession(session);
     res.status = 500;
     res.set_content(
-        json{{"error", {{"message", std::string("Server error: ") + e.what()}}}}
-            .dump(),
+        ErrorResponse(std::string("Server error: ") + e.what()).dump(),
         "application/json");
   }
 }
@@ -319,23 +307,13 @@ void HandleGenerateContentStreaming(ServerState& state,
                                     const httplib::Request& req,
                                     httplib::Response& res) {
   try {
-    json request = json::parse(req.body);
+    const json request = json::parse(req.body);
+    const std::vector<ChatTurn> turns = ParseTurns(request);
 
     // Get or create session (acquires sessions_mutex, then releases it).
-    std::string session_id = request.value("sessionId", GenerateSessionId());
+    const std::string session_id =
+        request.value("sessionId", GenerateSessionId());
     auto session = state.GetOrCreateSession(session_id);
-
-    // Extract prompt from API format
-    std::string prompt;
-    if (request.contains("contents")) {
-      prompt = WrapMessagesWithTurnMarkers(request["contents"]);
-    } else {
-      res.status = 400;
-      res.set_content(
-          json{{"error", {{"message", "Missing 'contents' field"}}}}.dump(),
-          "application/json");
-      return;
-    }
 
     // Set up SSE headers
     res.set_header("Content-Type", "text/event-stream");
@@ -347,97 +325,46 @@ void HandleGenerateContentStreaming(ServerState& state,
     // by value (shared_ptr copy), keeping the session alive even if cleanup
     // erases it from the map.
     res.set_chunked_content_provider(
-        "text/event-stream", [&state, request, prompt, session](
+        "text/event-stream", [&state, request, turns, session](
                                  size_t offset, httplib::DataSink& sink) {
+          const auto send = [&sink](const std::string& data) {
+            const std::string event = "data: " + data + "\n\n";
+            sink.write(event.data(), event.size());
+          };
           try {
             json final_event = CreateAPIResponse("", false);
             {
               // Lock for inference (sessions_mutex is NOT held here --
               // consistent ordering: sessions_mutex before inference_mutex).
               std::lock_guard<std::mutex> lock(state.inference_mutex);
-
-              // Set up runtime config
-              RuntimeConfig runtime_config =
-                  ParseGenerationConfig(request, state.gemma->Config());
-
-              // Tokenize prompt
-              std::vector<int> tokens = WrapAndTokenize(
-                  state.gemma->Tokenizer(), state.gemma->ChatTemplate(),
-                  state.gemma->Config().wrapping, session->abs_pos, prompt);
-
-              // Stream token callback
-              std::string accumulated_text;
-              auto stream_token = [&](int token, float) {
-                // Skip prompt tokens
-                if (session->abs_pos < tokens.size()) {
-                  session->abs_pos++;
-                  return true;
-                }
-
-                session->abs_pos++;
-
-                // Check for EOS
-                if (state.gemma->Config().IsEOS(token)) {
-                  return true;
-                }
-
-                // Decode token
-                std::string token_text;
-                state.gemma->Tokenizer().Decode(std::vector<int>{token},
-                                                &token_text);
-                accumulated_text += token_text;
-
-                // Send SSE event using unified formatter
-                json event = CreateAPIResponse(token_text, true);
-
-                std::string sse_data = "data: " + event.dump() + "\n\n";
-                sink.write(sse_data.data(), sse_data.size());
-
-                return true;
-              };
-
-              runtime_config.stream_token = stream_token;
-
-              // Run inference with KV cache
-              TimingInfo timing_info = {.verbosity = 0};
-              size_t prefix_end = 0;
-
-              state.gemma->Generate(runtime_config, tokens, session->abs_pos,
-                                    prefix_end, *session->kv_cache, *state.env,
-                                    timing_info);
-
-              // Send final event using unified formatter
-              final_event["usageMetadata"] = {
-                  {"promptTokenCount", tokens.size()},
-                  {"candidatesTokenCount", session->abs_pos - tokens.size()},
-                  {"totalTokenCount", session->abs_pos}};
+              final_event["usageMetadata"] =
+                  GenerateReply(state, *session, request, turns,
+                                [&](const std::string& text) {
+                                  send(CreateAPIResponse(text, true).dump());
+                                });
             }
             state.TouchSession(session);
 
-            std::string final_sse = "data: " + final_event.dump() + "\n\n";
-            sink.write(final_sse.data(), final_sse.size());
-
-            // Send done event
-            sink.write("data: [DONE]\n\n", 15);
+            send(final_event.dump());
+            send("[DONE]");
 
             // Ensure all data is sent
             sink.done();
             return false;  // End streaming
           } catch (const std::exception& e) {
             state.TouchSession(session);
-            json error_event = {{"error", {{"message", e.what()}}}};
-            std::string error_sse = "data: " + error_event.dump() + "\n\n";
-            sink.write(error_sse.data(), error_sse.size());
+            send(ErrorResponse(e.what()).dump());
             return false;
           }
         });
   } catch (const json::exception& e) {
     res.status = 400;
     res.set_content(
-        json{{"error",
-              {{"message", std::string("JSON parsing error: ") + e.what()}}}}
-            .dump(),
+        ErrorResponse(std::string("JSON parsing error: ") + e.what()).dump(),
         "application/json");
+  } catch (const std::invalid_argument& e) {
+    res.status = 400;
+    res.set_content(ErrorResponse(e.what()).dump(), "application/json");
   }
 }
 

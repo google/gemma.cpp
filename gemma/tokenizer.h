@@ -92,6 +92,21 @@ std::vector<int> WrapAndTokenize(const GemmaTokenizer& tokenizer,
                                  const std::string& prompt,
                                  size_t image_batch_size);
 
+// One turn of a conversation, without any control tokens.
+struct ChatTurn {
+  bool is_model = false;  // else user
+  std::string text;
+};
+
+// As above, but for several turns, e.g. a chat history. User turns are wrapped
+// and model turns follow the preceding "start_of_turn" as if they had been
+// generated. The first turn must be from the user. `pos` is that of the first
+// token, hence nonzero when continuing a conversation in the KV cache.
+std::vector<int> WrapAndTokenize(const GemmaTokenizer& tokenizer,
+                                 const GemmaChatTemplate& chat_template,
+                                 PromptWrapping wrapping, size_t pos,
+                                 const std::vector<ChatTurn>& turns);
+
 }  // namespace gcpp
 
 #endif  // THIRD_PARTY_GEMMA_CPP_GEMMA_TOKENIZER_H_
