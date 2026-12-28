@@ -59,6 +59,7 @@
 #include "gemma/configs.h"
 #include "gemma/flash_attention.h"
 #include "gemma/flash_attention_amx-inl.h"
+#include "gemma/flash_attention_arm-inl.h"
 #include "gemma/tiled_attention.h"
 #include "ops/ops-inl.h"
 #include "hwy/tests/test_util-inl.h"
@@ -1728,6 +1729,384 @@ void TestTiledFlashAttentionAMXInt8Fallback() {
       /*qkv_dim=*/64, TestDataDistribution::kGaussianWithOutliers);
 }
 
+// Verifies outputs do not depend on initial workspace contents (each block
+// writes all active `softmax_buf` logits before reading them): compares 0x44
+// (+785.07f, dominates hn::Max on IEEE maxNum targets where 0xFF -qNaN is
+// discarded), 0xFF, and nullptr workspaces bit-identically against a
+// `kMaskedLogitVal`-filled workspace, including multi-block stale-data parity
+// against block-aligned chained fresh workspaces.
+template <typename KV_T>
+void RunWorkspacePoisonSuite(gcpp::KVEncoding enc, TiledTestKernel kernel,
+                             const char* tag) {
+  using Setup = TiledFlashAttentionTestSetup<KV_T>;
+  using Bytes = hwy::AlignedVector<uint8_t>;
+  using PosVec = std::vector<size_t>;
+  constexpr size_t kBlock =
+      IsInt8<KV_T>() ? kArmBlockSizeInt8 : kArmBlockSizeBf16;
+  constexpr size_t kWsBytes = size_t{1} << 20;
+  constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+  ThreadingArgs threading_args;
+  ThreadingContext ctx(threading_args);
+
+  struct Out {
+    MatStorageT<float> att;
+    std::vector<float> sums, maxs;
+  };
+  auto masked_ws = []() {
+    Bytes ws(kWsBytes);
+    auto* ptr = HWY_RCAST_ALIGNED(float*, ws.data());
+    std::fill(ptr, ptr + kWsBytes / sizeof(float), kMaskedLogitVal);
+    return ws;
+  };
+  auto make_out = [&](size_t num_queries) {
+    Out out{MatStorageT<float>("att", Extents2D(num_queries, Setup::kQkvDim),
+                               ctx.allocator, MatPadding::kOdd),
+            std::vector<float>(num_queries, 0.0f),
+            std::vector<float>(num_queries,
+                               -std::numeric_limits<float>::max() / 2.0f)};
+    ZeroInit(out.att);
+    return out;
+  };
+  auto run = [&](const Setup& setup, const PosVec& starts, const PosVec& lasts,
+                 Bytes* ws) HWY_ATTR {
+    Out out = make_out(setup.num_queries);
+    setup.Run(0, setup.num_queries, hwy::Span<const size_t>(starts),
+              hwy::Span<const size_t>(lasts), out.att, out.sums.data(),
+              out.maxs.data(), ws);
+    return out;
+  };
+  auto check_ref = [&](const char* label, const Setup& setup,
+                       const PosVec& starts, const PosVec& lasts,
+                       const Out& ref, bool check_null) HWY_ATTR {
+    Bytes ws_pos(kWsBytes, 0x44), ws_nan(kWsBytes, 0xFF);
+    Bytes* modes[3] = {&ws_pos, &ws_nan, nullptr};
+    constexpr const char* kModeNames[3] = {"0x44", "0xFF", "nullptr"};
+    for (size_t mode = 0; mode < (check_null ? 3 : 2); ++mode) {
+      SCOPED_TRACE(testing::Message()
+                   << tag << " [" << label << "/" << kModeNames[mode] << "]");
+      const Out got = run(setup, starts, lasts, modes[mode]);
+      size_t diffs = 0;
+      const char* first_buf = "";
+      size_t first_q = 0, first_i = 0;
+      float first_exp = 0.0f, first_got = 0.0f;
+      auto record = [&](const char* buf, size_t q, size_t i, float expected,
+                        float actual) {
+        if (diffs == 0) {
+          first_buf = buf;
+          first_q = q;
+          first_i = i;
+          first_exp = expected;
+          first_got = actual;
+        }
+        ++diffs;
+      };
+      for (size_t q = 0; q < setup.num_queries; ++q) {
+        if (std::memcmp(&ref.sums[q], &got.sums[q], sizeof(float)) != 0) {
+          record("sums", q, 0, ref.sums[q], got.sums[q]);
+        }
+        if (std::memcmp(&ref.maxs[q], &got.maxs[q], sizeof(float)) != 0) {
+          record("maxs", q, 0, ref.maxs[q], got.maxs[q]);
+        }
+        for (size_t i = 0; i < Setup::kQkvDim; ++i) {
+          const float expected = ref.att.Row(q)[i];
+          const float actual = got.att.Row(q)[i];
+          if (std::memcmp(&expected, &actual, sizeof(float)) != 0) {
+            record("att", q, i, expected, actual);
+          }
+        }
+      }
+      EXPECT_EQ(diffs, size_t{0})
+          << "first mismatch " << first_buf << "(" << first_q << "," << first_i
+          << ") expected=" << first_exp << " got=" << first_got;
+    }
+  };
+  auto check = [&](const Setup& setup, const PosVec& starts,
+                   const PosVec& lasts, bool check_null = false) HWY_ATTR {
+    Bytes ws_ref = masked_ws();
+    check_ref("single", setup, starts, lasts,
+              run(setup, starts, lasts, &ws_ref), check_null);
+  };
+
+  for (size_t len :
+       {1, 7, 8, 16, 31, 32, 33, 64, 127, 128, 129, 511, 512, 513}) {
+    SCOPED_TRACE(testing::Message() << "len=" << len << " num_queries=9");
+    check(Setup(enc, kernel, 9, ctx, len), PosVec(9, 0), PosVec(9, len - 1),
+          len == 511 || len == 512);
+  }
+  for (size_t num_queries = 1; num_queries <= 13; ++num_queries) {
+    SCOPED_TRACE(testing::Message()
+                 << "len=" << (kBlock + 64) << " num_queries=" << num_queries);
+    check(Setup(enc, kernel, num_queries, ctx, kBlock + 64),
+          PosVec(num_queries, 0), PosVec(num_queries, kBlock + 63));
+  }
+
+  // Multi-block stale-data check vs block-aligned chained fresh workspaces
+  // (partial block 1 with trailing skip and leading+trailing skip).
+  const size_t two_len = kBlock + (kBlock - 32);
+  const Setup two_block(enc, kernel, 10, ctx, two_len);
+  const size_t block_tiles = kBlock / gcpp::KVCache::kTileSize;
+  auto check_two_block = [&](const char* case_name, const PosVec& starts,
+                             const PosVec& lasts) HWY_ATTR {
+    SCOPED_TRACE(testing::Message() << "two_block=" << case_name
+                                    << " len=" << two_len << " num_queries=10");
+    Out chained = make_out(10);
+    for (size_t block = 0; block < 2; ++block) {
+      const size_t lo = block * kBlock, hi = lo + kBlock - 1;
+      PosVec block_starts(10), block_lasts(10);
+      for (size_t q = 0; q < 10; ++q) {
+        const bool skip =
+            starts[q] > lasts[q] || lasts[q] < lo || starts[q] > hi;
+        block_starts[q] = skip ? kMaxSz : std::max(starts[q], lo) - lo;
+        block_lasts[q] = skip ? 0 : std::min(lasts[q], hi) - lo;
+      }
+      MatPtr slice = two_block.kv;
+      slice.OverrideRows(block == 0 ? block_tiles
+                                    : two_block.kv.Rows() - block_tiles);
+      slice.SetPtr(
+          const_cast<uint8_t*>(two_block.kv.RowBytes(block * block_tiles)),
+          two_block.kv.Stride());
+      Bytes fresh_ws = masked_ws();
+      two_block.Run(0, 10, hwy::Span<const size_t>(block_starts),
+                    hwy::Span<const size_t>(block_lasts), chained.att,
+                    chained.sums.data(), chained.maxs.data(), &fresh_ws,
+                    hwy::Span<const MatPtr>(&slice, 1));
+    }
+    check_ref(case_name, two_block, starts, lasts, chained, true);
+  };
+  PosVec starts(10, 0), lasts(10, two_len - 1);
+  lasts[0] = kBlock - 1;
+  for (size_t q = 1; q < 8; ++q) {
+    lasts[q] = kBlock + 31;
+  }
+  check_two_block("block_trailing_skip", starts, lasts);
+  lasts.assign(10, two_len - 1);
+  starts[8] = starts[9] = kBlock + 32;
+  lasts[8] = lasts[9] = kBlock + 63;
+  check_two_block("block_lead_trail_skip", starts, lasts);
+
+  struct QueryRange {
+    const char* name;
+    size_t start;
+    size_t last;
+  };
+  for (const QueryRange range :
+       {QueryRange{"block1_only", kBlock, two_len - 1},
+        QueryRange{"block1_offset1", kBlock + 1, two_len - 1},
+        QueryRange{"block0_partial", 0, kBlock - 2},
+        QueryRange{"empty_max_zero", kMaxSz, 0},
+        QueryRange{"reversed", 100, 50}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "range=" << range.name << " [" << range.start << ","
+                 << range.last << "] len=" << two_len << " num_queries=10");
+    check(two_block, PosVec(10, range.start), PosVec(10, range.last));
+    if (range.start > range.last) {
+      SCOPED_TRACE(testing::Message() << "mixed_with_active");
+      starts.assign(10, 0);
+      lasts.assign(10, kBlock + 63);
+      starts[1] = starts[9] = range.start;
+      lasts[1] = lasts[9] = range.last;
+      check(two_block, starts, lasts);
+    }
+  }
+}
+
+void TestMatrixAccumulationWorkspacePoison() {
+  if (hn::Lanes(hn::ScalableTag<BF16>()) > 32) {
+    GTEST_SKIP() << "MatrixAccumulation requires vectors of at most 512 bits.";
+  }
+  RunWorkspacePoisonSuite<int8_t>(gcpp::KVEncoding::kInt8MatrixAccumulation,
+                                  TiledTestKernel::kMatrixAccumulationInt8,
+                                  "Int8");
+  RunWorkspacePoisonSuite<BF16>(gcpp::KVEncoding::kBF16MatrixAccumulation,
+                                TiledTestKernel::kMatrixAccumulationBF16,
+                                "BF16");
+}
+
+void TestSVBlockInt8FoldedRescale() {
+  if (hn::Lanes(hn::ScalableTag<BF16>()) > 32) {
+    GTEST_SKIP() << "MatrixAccumulation requires vectors of at most 512 bits.";
+  }
+  ThreadingArgs threading_args;
+  ThreadingContext ctx(threading_args);
+
+  constexpr size_t kDim = 64, kTotalRows = 16, kBaseQ = 8;
+  constexpr int kNumQ = 7;
+  hwy::AlignedVector<int8_t> v_tile(kDim * 32, 0);
+  hwy::AlignedVector<uint8_t> q_weights(4 * 64, 0);
+  HWY_ALIGN GroupInfo group_infos[4] = {{nullptr, v_tile.data(), 0},
+                                        {nullptr, v_tile.data(), 8},
+                                        {nullptr, v_tile.data(), 16},
+                                        {nullptr, v_tile.data(), 24}};
+  const Extents2D ext(kTotalRows, kDim);
+  MatStorageT<float> term("term", ext, ctx.allocator, MatPadding::kOdd);
+  MatStorageT<float> actual("actual", ext, ctx.allocator, MatPadding::kOdd);
+  MatStorageT<float> ref("ref", ext, ctx.allocator, MatPadding::kOdd);
+
+#if HWY_NATIVE_FMA
+  // 1. Direct FMA cancellation witness (2^-47 vs 0) when HWY_NATIVE_FMA is set.
+  v_tile[0] = 1;
+  q_weights[0] = 1;
+  const float old_val = 1.0f + std::ldexp(1.0f, -23);
+  const float scale_val = 0.5f + std::ldexp(1.0f, -24);
+  const float term_val = -(0.5f + std::ldexp(1.0f, -23));
+  HWY_ALIGN float fma_scales[8] = {scale_val}, fma_w_scales[8] = {term_val};
+  std::fill(actual.Row(0), actual.Row(0) + 8, old_val);
+  TileFlashAttentionSVBlockInt8<1>(0, 8, fma_scales, actual.Row(0),
+                                   actual.Stride(), group_infos, 1,
+                                   q_weights.data(), fma_w_scales);
+  const volatile float prod = old_val * scale_val;
+  const float fma_ref = std::fmaf(old_val, scale_val, term_val);
+  EXPECT_NE(fma_ref, prod + term_val);
+  EXPECT_EQ(std::memcmp(&actual.Row(0)[0], &fma_ref, sizeof(float)), 0)
+      << "got=" << actual.Row(0)[0] << " expected=" << fma_ref;
+#endif
+
+  // 2. Distinct per-query scales_old at q_base_idx = 8 (odd kNumQueries = 7)
+  // with untouched sentinels [0..7, 15]: zero-V exact oracle & 2-block parity.
+  HWY_ALIGN float w_scales[8] = {0.002f, -0.003f, 0.004f, -0.005f,
+                                 0.006f, -0.007f, 0.008f, -0.009f};
+  const float block_scales[2][8] = {
+      {0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 0.9375f},
+      {0.91f, 0.79f, 0.61f, 0.53f, 0.41f, 0.29f, 0.19f, 0.11f}};
+  for (bool zero_v : {true, false}) {
+    std::fill(v_tile.begin(), v_tile.end(), int8_t{0});
+    std::fill(q_weights.begin(), q_weights.end(), uint8_t{1});
+    if (!zero_v) {
+      for (size_t i = 0; i < v_tile.size(); ++i) {
+        v_tile[i] = static_cast<int8_t>(static_cast<int>((i * 37) % 251) - 125);
+      }
+      for (size_t i = 0; i < q_weights.size(); ++i) {
+        q_weights[i] = static_cast<uint8_t>((i * 29 + 7) % 255);
+      }
+      // Independent scalar int32 dot-product reference (|acc| < 2^20, so
+      // static_cast<float>(acc) is exact).
+      for (size_t q = 0; q < kNumQ; ++q) {
+        for (size_t ch = 0; ch < kDim; ++ch) {
+          int32_t acc = 0;
+          for (size_t g = 0; g < 4; ++g) {
+            for (size_t k = 0; k < 8; ++k) {
+              acc +=
+                  int32_t{q_weights[g * 64 + q * 8 + k]} *
+                  int32_t{v_tile[((ch / 8) * 4 + g) * 64 + (ch % 8) * 8 + k]};
+            }
+          }
+          term.Row(kBaseQ + q)[ch] = static_cast<float>(acc) * w_scales[q];
+        }
+      }
+    }
+    for (size_t q = 0; q < kTotalRows; ++q) {
+      for (size_t i = 0; i < kDim; ++i) {
+        actual.Row(q)[i] = ref.Row(q)[i] = 0.25f * static_cast<float>(q + 1) -
+                                           1.4f * static_cast<float>(i % 5);
+      }
+    }
+    for (size_t block = 0; block < (zero_v ? 1u : 2u); ++block) {
+      for (size_t q = 0; q < kNumQ; ++q) {
+        for (size_t i = 0; i < kDim; ++i) {
+#if HWY_NATIVE_FMA
+          ref.Row(kBaseQ + q)[i] =
+              zero_v ? (ref.Row(kBaseQ + q)[i] * block_scales[block][q])
+                     : std::fmaf(ref.Row(kBaseQ + q)[i], block_scales[block][q],
+                                 term.Row(kBaseQ + q)[i]);
+#else
+          const volatile float scaled =
+              ref.Row(kBaseQ + q)[i] * block_scales[block][q];
+          ref.Row(kBaseQ + q)[i] =
+              zero_v ? scaled : (scaled + term.Row(kBaseQ + q)[i]);
+#endif
+        }
+      }
+      TileFlashAttentionSVBlockInt8<kNumQ>(
+          kBaseQ, kDim, block_scales[block], actual.Row(0), actual.Stride(),
+          group_infos, 4, q_weights.data(), w_scales);
+    }
+    size_t exact_mismatches = 0, non_finite = 0;
+    size_t first_q = 0, first_i = 0;
+    float first_exp = 0.0f, first_got = 0.0f;
+    double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+    for (size_t q = 0; q < kTotalRows; ++q) {
+      const bool in_range = q >= kBaseQ && q < kBaseQ + kNumQ;
+      for (size_t i = 0; i < kDim; ++i) {
+        const float expected = ref.Row(q)[i], got = actual.Row(q)[i];
+        if (!in_range || zero_v || (HWY_NATIVE_FMA != 0)) {
+          if (std::memcmp(&expected, &got, sizeof(float)) != 0) {
+            if (exact_mismatches == 0) {
+              first_q = q;
+              first_i = i;
+              first_exp = expected;
+              first_got = got;
+            }
+            ++exact_mismatches;
+          }
+        }
+        if (in_range && !zero_v) {
+          non_finite += !std::isfinite(got);
+          const double diff = static_cast<double>(got) - expected;
+          sum_sq_diff += diff * diff;
+          sum_sq_ref += static_cast<double>(expected) * expected;
+        }
+      }
+    }
+    EXPECT_EQ(exact_mismatches, size_t{0})
+        << "zero_v=" << zero_v << " first mismatch (" << first_q << ","
+        << first_i << ") expected=" << first_exp << " got=" << first_got;
+    if (!zero_v) {
+      EXPECT_EQ(non_finite, size_t{0});
+      EXPECT_GT(sum_sq_ref, 0.0);
+      EXPECT_LE(std::sqrt(sum_sq_diff / sum_sq_ref), 1e-5);
+    }
+  }
+
+  // 3. Known NaN / +/-inf output classes for scales_old in {0, 1} (kNumQ = 8),
+  // mixing 0 and 1 across both even (q0) and odd (q1) rows.
+  std::fill(v_tile.begin(), v_tile.begin() + 256, int8_t{1});
+  std::fill(q_weights.begin(), q_weights.begin() + 64, uint8_t{1});
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float init_lanes[8] = {nan, inf, -inf, 3.5f, -0.0f, -2.25f, 0.0f, 1.5f};
+  HWY_ALIGN float mixed_scales[8] = {0.0f, 0.0f, 1.0f, 1.0f,
+                                     0.0f, 1.0f, 1.0f, 0.0f};
+  for (size_t q = 0; q < 8; ++q) {
+    hwy::CopyBytes(init_lanes, actual.Row(q), sizeof(init_lanes));
+  }
+  TileFlashAttentionSVBlockInt8<8>(0, 8, mixed_scales, actual.Row(0),
+                                   actual.Stride(), group_infos, 1,
+                                   q_weights.data(), w_scales);
+  size_t class_mismatches = 0;
+  size_t first_class_q = 0, first_class_i = 0;
+  float first_class_init = 0.0f, first_class_add = 0.0f, first_class_got = 0.0f;
+  for (size_t q = 0; q < 8; ++q) {
+    // 1 group of 8 tokens with all v_tile = 1 and q_weights = 1 -> exact 8.0f.
+    const float add = 8.0f * w_scales[q];
+    for (size_t i = 0; i < 8; ++i) {
+      const float init = init_lanes[i], got = actual.Row(q)[i];
+      const bool ok =
+          (mixed_scales[q] == 0.0f)
+              ? ((std::isnan(init) || std::isinf(init)) ? std::isnan(got)
+                                                        : got == add)
+              : (std::isnan(init)   ? std::isnan(got)
+                 : std::isinf(init) ? (std::isinf(got) &&
+                                       std::signbit(got) == std::signbit(init))
+                                    : got == init + add);
+      if (!ok) {
+        if (class_mismatches == 0) {
+          first_class_q = q;
+          first_class_i = i;
+          first_class_init = init;
+          first_class_add = add;
+          first_class_got = got;
+        }
+        ++class_mismatches;
+      }
+    }
+  }
+  EXPECT_EQ(class_mismatches, size_t{0})
+      << "scales_old in {0,1} NaN/inf first mismatch (" << first_class_q << ","
+      << first_class_i << ") scale=" << mixed_scales[first_class_q]
+      << " init=" << first_class_init << " add=" << first_class_add
+      << " got=" << first_class_got;
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -1765,6 +2144,9 @@ HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionInt8BF16);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionInt8Int16);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest,
                       TestTiledFlashAttentionInt8MatrixAccumulation);
+HWY_EXPORT_AND_TEST_P(FlashAttentionTest,
+                      TestMatrixAccumulationWorkspacePoison);
+HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestSVBlockInt8FoldedRescale);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest,
                       TestTiledFlashAttentionMixedQueryRanges);
 HWY_EXPORT_AND_TEST_P(FlashAttentionTest, TestTiledFlashAttentionChainedCalls);

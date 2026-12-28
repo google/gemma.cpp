@@ -440,6 +440,8 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
     const GroupInfo* group_infos, size_t num_groups,
     const uint8_t* HWY_RESTRICT q_weights_pre,
     const float* HWY_RESTRICT w_scales_pre) {
+  static_assert(kNumQueries >= 1 && kNumQueries <= 8);
+  HWY_DASSERT(qkv_dim % 8 == 0);
   namespace hn = hwy::HWY_NAMESPACE;
   using DI8 = hn::Full128<int8_t>;
   const DI8 di8;
@@ -456,17 +458,7 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
   const DF4 df4;
   using VF4 = hn::Vec<DF4>;
 
-  // 1. Scale the old accumulator values in att_out
-  for (size_t q = 0; q < kNumQueries; ++q) {
-    float* HWY_RESTRICT out = att_out + (q_base_idx + q) * att_out_stride;
-    const VF4 s = hn::Set(df4, scales_old[q]);
-    for (size_t d = 0; d < qkv_dim; d += 4) {
-      const VF4 old = hn::LoadU(df4, out + d);
-      hn::StoreU(hn::Mul(old, s), df4, out + d);
-    }
-  }
-
-  // 2. Loop over channel groups (each group has 8 channels)
+  // 1. Loop over channel groups (each group has 8 channels)
   for (size_t ch_base = 0; ch_base < qkv_dim; ch_base += 8) {
     size_t ch_g = ch_base / 8;
 
@@ -480,7 +472,7 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
     VI32 acc30 = hn::Zero(di32), acc31 = hn::Zero(di32), acc32 = hn::Zero(di32),
          acc33 = hn::Zero(di32);
 
-    // 3. Accumulate over steps in int32
+    // 2. Accumulate over steps in int32
     for (size_t g = 0; g < num_groups; ++g) {
       const auto& gi = group_infos[g];
       size_t tg8 = gi.token_in_tile / 8;
@@ -506,7 +498,7 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
                                      acc32, acc33);
     }
 
-    // 4. Dequantize and write back
+    // 3. Dequantize, rescale old att_out, and write back
     auto dequant_and_store = [&](size_t qp, VI32 acc0, VI32 acc1, VI32 acc2,
                                  VI32 acc3) HWY_ATTR {
       size_t q0 = qp * 2;
@@ -529,16 +521,21 @@ HWY_INLINE void TileFlashAttentionSVBlockInt8(
       VF4 Q1_lo = ConcatUpperUpper_VLA(df4, C1_f, C0_f);
       VF4 Q1_hi = ConcatUpperUpper_VLA(df4, C3_f, C2_f);
 
-      if (q0 < kNumQueries) {
-        float* out = att_out + (q_base_idx + q0) * att_out_stride + ch_base;
-        hn::StoreU(hn::Add(hn::LoadU(df4, out + 0), Q0_lo), df4, out + 0);
-        hn::StoreU(hn::Add(hn::LoadU(df4, out + 4), Q0_hi), df4, out + 4);
-      }
-      if (q1 < kNumQueries) {
-        float* out = att_out + (q_base_idx + q1) * att_out_stride + ch_base;
-        hn::StoreU(hn::Add(hn::LoadU(df4, out + 0), Q1_lo), df4, out + 0);
-        hn::StoreU(hn::Add(hn::LoadU(df4, out + 4), Q1_hi), df4, out + 4);
-      }
+      // Rescale the old accumulator in the same load/store that adds the new
+      // term. hn::MulAdd rounds once where HWY_NATIVE_FMA is set, so results
+      // can differ from Mul-then-Add unless scales_old is 0 or 1 (which match
+      // two-step arithmetic).
+      auto store_row = [&](size_t q, VF4 lo, VF4 hi) HWY_ATTR {
+        float* HWY_RESTRICT out =
+            att_out + (q_base_idx + q) * att_out_stride + ch_base;
+        const VF4 old_scale = hn::Set(df4, scales_old[q]);
+        const VF4 old_lo = hn::LoadU(df4, out + 0);
+        const VF4 old_hi = hn::LoadU(df4, out + 4);
+        hn::StoreU(hn::MulAdd(old_lo, old_scale, lo), df4, out + 0);
+        hn::StoreU(hn::MulAdd(old_hi, old_scale, hi), df4, out + 4);
+      };
+      store_row(q0, Q0_lo, Q0_hi);
+      if (q1 < kNumQueries) store_row(q1, Q1_lo, Q1_hi);
     };
 
     if constexpr (kNumQueries >= 1) {
@@ -1039,8 +1036,10 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
 
   // The workspace is reused across calls, so buffers that are read before being
   // fully written must be re-initialized here rather than relying on
-  // allocation-time initialization. `softmax_buf` is exempt: the main loop
-  // below refills it in its entirety before every use.
+  // allocation-time initialization. `softmax_buf` is exempt: on every block,
+  // `inner_loop_qk` unconditionally writes the first `actual_block_size`
+  // entries of each of the `q_count` strided rows (both masked-skip and compute
+  // paths), and no downstream stage reads past `actual_block_size`.
   //
   // att_out is the IN/OUT accumulator and is not part of the workspace.
 
@@ -1068,7 +1067,6 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
   size_t position = 0;
 
   while (position <= largest_last_pos) {
-    std::fill(softmax_buf.begin(), softmax_buf.end(), kMaskedLogitVal);
     size_t remaining_tokens = largest_last_pos - position + 1;
 
     // Blocks start at multiples of kBlockSize, hence on tile boundaries, and
@@ -1107,6 +1105,8 @@ HWY_ATTR void TileFlashAttentionReturnExpSumsAndMaxLogitsBF16_Impl(
       size_t step_pos = position + step_idx * kBf16Lanes;
       if (step_pos + kBf16Lanes <= min_start_pos_per_group[loop_idx] ||
           step_pos > max_last_pos_per_group[loop_idx]) {
+        // `softmax_buf` is not pre-filled, so every early exit must write its
+        // step.
         float* softmax_buf_ptr =
             softmax_buf.data() + query_idx * kBlockSize + step_idx * kBf16Lanes;
         for (size_t q = 0; q < kNumQueries; ++q) {
