@@ -44,6 +44,7 @@
 #include "gemma/attention.h"
 #include "gemma/flash_attention.h"
 #include "gemma/gemma-inl.h"
+#include "gemma/vit.h"
 #include "ops/ops-inl.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -114,19 +115,16 @@ void GetAspectRatioPreservingSize(int height, int width, int patch_size,
 
 static HWY_NOINLINE void EmbedImagePatchesGemma4(
     const Image& image, const ModelConfig& model_config,
-    const WeightsPtrs& weights, Activations& activations, MatMulEnv& env) {
+    const WeightsPtrs& weights, Activations& activations,
+    MatStorageT<float>& image_patches, MatMulEnv& env) {
   const size_t model_dim = model_config.vit_config.model_dim;      // 768
   const size_t patch_width = model_config.vit_config.patch_width;  // 16
-  const size_t patch_area = patch_width * patch_width * 3;         // 768
   const hwy::Divisor div_patch_dim(patch_width);
 
   const size_t num_real_patches =
       (image.height() / patch_width) * (image.width() / patch_width);
   HWY_ASSERT(num_real_patches == activations.x.Rows());
-
-  MatStorageT<float> image_patches("patches",
-                                   Extents2D(num_real_patches, patch_area),
-                                   env.ctx.allocator, MatPadding::kOdd);
+  image_patches.OverrideRows(num_real_patches);
 
   for (size_t i = 0; i < num_real_patches; ++i) {
     float* row = image_patches.Row(i);
@@ -567,7 +565,8 @@ void VitGemma4TransformerLayer(size_t num_real_patches, const size_t layer_idx,
 void PrefillVitGemma4(const ModelConfig& model_config,
                       const WeightsPtrs& weights,
                       const RuntimeConfig& runtime_config, const Image& image,
-                      ImageTokens& image_tokens, MatMulEnv& env) {
+                      ImageTokens& image_tokens, MatMulEnv& env,
+                      VitWorkspace* workspace) {
   PROFILER_ZONE("Gen.PrefillVitGemma4");
   AssertValidImage(model_config, image);
   const size_t vit_model_dim = model_config.vit_config.model_dim;  // 768
@@ -586,6 +585,7 @@ void PrefillVitGemma4(const ModelConfig& model_config,
 
   const size_t H_p = target_height / patch_width;
   const size_t W_p = target_width / patch_width;
+  HWY_ASSERT(pooling_kernel_size == 3);
   const size_t H_g = H_p / 3;
   const size_t W_g = W_p / 3;
   const size_t num_pooled_tokens = H_g * W_g;
@@ -600,18 +600,21 @@ void PrefillVitGemma4(const ModelConfig& model_config,
   resized_image.ResizeBicubic(target_width, target_height);
 
   // Size activations to num_real_patches to avoid padded compute.
-  const ModelConfig vit_config = GetVitConfig(model_config);
-  std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> vit_row_ptrs;
-  Activations activations(runtime_config, vit_config, num_real_patches,
-                          num_real_patches, env.ctx, vit_row_ptrs);
-  const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
-  activations.attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
-  activations.attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
-  activations.attention.vit_kv_reshaped = true;
+  VitWorkspace local_ws;
+  VitWorkspace& ws = workspace ? *workspace : local_ws;
+  ReserveVitWorkspace(runtime_config, model_config, num_real_patches, env.ctx,
+                      ws);
+  Activations& activations = ws.state->activations;
+  if (!activations.attention.vit_kv_reshaped) {
+    const size_t kNF = hn::Lanes(hn::ScalableTag<float>());
+    activations.attention.vit_K_T.ReshapePackedRowsToCols(2 * kNF);
+    activations.attention.vit_V_T.ReshapePackedRowsToCols(2 * kNF);
+    activations.attention.vit_kv_reshaped = true;
+  }
 
   // 2. Embed patches & add position embeddings
   EmbedImagePatchesGemma4(resized_image, model_config, weights, activations,
-                          env);
+                          ws.state->image_patches, env);
 
   // 3. Go through all layers.
   for (size_t layer_idx = 0;
@@ -625,9 +628,8 @@ void PrefillVitGemma4(const ModelConfig& model_config,
   // LayerNorm with scale/bias). Output feeds directly into pooling.
 
   // 5. Pooling (3x3 average pooling)
-  MatStorageT<float> pooled("pooled",
-                            Extents2D(num_pooled_tokens, vit_model_dim),
-                            env.ctx.allocator, MatPadding::kOdd);
+  MatStorageT<float>& pooled = ws.state->pooled;
+  pooled.OverrideRows(num_pooled_tokens);
   gcpp::ZeroInit(pooled);
 
   for (size_t gy = 0; gy < H_g; ++gy) {

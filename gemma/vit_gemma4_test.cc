@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -17,6 +18,10 @@
 #include "util/mat.h"
 #include "util/threading_context.h"
 #include "hwy/base.h"
+
+#if HWY_IS_TSAN
+#include <thread>  // NOLINT
+#endif
 
 #ifndef HWY_DISABLED_TARGETS
 #define HWY_DISABLED_TARGETS GEMMA_DISABLED_TARGETS
@@ -38,7 +43,7 @@ void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
-                          TimingInfo& timing_info);
+                          TimingInfo& timing_info, VitWorkspace* workspace);
 
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -130,8 +135,8 @@ Image MakeTestImage(int width, int height, size_t seed = 0) {
 
 // Encodes `img` with a fresh MatMulEnv so MMAutoTune tile choices stay identical.
 std::vector<float> EncodeFresh(ThreadingContext& ctx, const TestVitModel& model,
-                               const Image& img, size_t budget,
-                               size_t capacity) {
+                               const Image& img, size_t budget, size_t capacity,
+                               VitWorkspace* ws = nullptr) {
   MatMulEnv env(ctx);
   ImageTokens out("out", Extents2D(capacity, model.config.model_dim),
                   ctx.allocator, MatPadding::kOdd);
@@ -140,7 +145,8 @@ std::vector<float> EncodeFresh(ThreadingContext& ctx, const TestVitModel& model,
   RuntimeConfig rc;
   rc.max_image_tokens = budget;
   HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(model.config, rc, /*seq_len=*/64,
-                                             *model.weights, img, out, env, ti);
+                                             *model.weights, img, out, env, ti,
+                                             ws);
   std::vector<float> flat(out.Rows() * out.Cols());
   for (size_t r = 0; r < out.Rows(); ++r) {
     std::copy_n(out.Row(r), out.Cols(), flat.data() + r * out.Cols());
@@ -205,7 +211,8 @@ TEST(VitGemma4Test, TrimsTrailingZeroPaddedSoftTokens) {
     RuntimeConfig runtime_config;
     HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, runtime_config,
                                                /*seq_len=*/64, *weights, image,
-                                               image_tokens, env, timing_info);
+                                               image_tokens, env, timing_info,
+                                               /*workspace=*/nullptr);
 
     ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
         << tc.width << "x" << tc.height;
@@ -256,8 +263,9 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
     TimingInfo ti;
     RuntimeConfig rc;
     rc.max_image_tokens = tc.budget;
-    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
-        config, rc, /*seq_len=*/64, weights, img, image_tokens, env, ti);
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, rc, /*seq_len=*/64,
+                                               weights, img, image_tokens, env,
+                                               ti, /*workspace=*/nullptr);
     ASSERT_EQ(image_tokens.Rows(), tc.expected_rows)
         << tc.width << "x" << tc.height << " budget=" << tc.budget;
     EXPECT_EQ(ti.image_tokens, tc.expected_rows * pool_area);
@@ -278,7 +286,7 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
   over_cap.max_image_tokens = 140;
   EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
                    config, over_cap, /*seq_len=*/64, weights, sq_image,
-                   small_tokens, env, ti),
+                   small_tokens, env, ti, /*workspace=*/nullptr),
                "rows 140");
 
   for (size_t bad_budget : {1u, 100u, 560u}) {
@@ -286,7 +294,7 @@ TEST(VitGemma4Test, ElasticImageTokenBudgets) {
     bad_rc.max_image_tokens = bad_budget;
     EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
                      config, bad_rc, /*seq_len=*/64, weights, sq_image,
-                     image_tokens, env, ti),
+                     image_tokens, env, ti, /*workspace=*/nullptr),
                  "Unsupported max_image_tokens");
   }
 }
@@ -315,12 +323,72 @@ void AllocateTypedNonZero(MatPtr& mat, uint64_t seed, ThreadingContext& ctx,
   }
 }
 
+std::unique_ptr<WeightsPtrs> AllocateSigLipVitWeights(
+    const ModelConfig& config, uint64_t seed, ThreadingContext& ctx,
+    std::vector<MatOwner>& owners) {
+  auto weights = std::make_unique<WeightsPtrs>(config);
+  MatPtr* const model_mats[] = {
+      &weights->vit_img_embedding_kernel, &weights->vit_img_embedding_bias,
+      &weights->vit_img_pos_embedding,    &weights->vit_encoder_norm_scale,
+      &weights->vit_encoder_norm_bias,    &weights->vit_img_head_kernel,
+      &weights->vit_img_head_bias,        &weights->mm_embed_norm,
+  };
+  for (MatPtr* m : model_mats) {
+    AllocateTypedNonZero(*m, ++seed, ctx, owners);
+  }
+  for (size_t i = 0; i < config.vit_config.layer_configs.size(); ++i) {
+    LayerWeightsPtrs* vl = weights->VitLayer(i);
+    MatPtr* const layer_mats[] = {
+        &vl->vit.layer_norm_0_scale, &vl->vit.layer_norm_0_bias,
+        &vl->vit.layer_norm_1_scale, &vl->vit.layer_norm_1_bias,
+        &vl->vit.qkv_einsum_w,       &vl->vit.qkv_einsum_b,
+        &vl->vit.attn_out_w,         &vl->vit.attn_out_b,
+        &vl->vit.linear_0_w,         &vl->vit.linear_0_b,
+        &vl->vit.linear_1_w,         &vl->vit.linear_1_b,
+    };
+    for (MatPtr* m : layer_mats) {
+      AllocateTypedNonZero(*m, ++seed, ctx, owners);
+    }
+  }
+  return weights;
+}
+
+void ExpectVitWorkspaceReuse(ThreadingContext& ctx, const ModelConfig& config,
+                             const WeightsPtrs& weights, const Image& image,
+                             size_t out_rows) {
+  VitWorkspace ws;
+  auto run_once = [&]() {
+    // Fresh MatMulEnv keeps MMAutoTune tile choices identical across calls.
+    MatMulEnv env(ctx);
+    ImageTokens out("out", Extents2D(out_rows, config.model_dim), ctx.allocator,
+                    MatPadding::kOdd);
+    out.AllocateAndAttachRowPtrs(env.row_ptrs);
+    const size_t row_ptrs_before = env.row_ptrs.size();
+    TimingInfo ti;
+    HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, RuntimeConfig(),
+                                               /*seq_len=*/out_rows, weights,
+                                               image, out, env, ti, &ws);
+    EXPECT_EQ(env.row_ptrs.size(), row_ptrs_before);
+    EXPECT_EQ(out.Rows(), out_rows);
+    ExpectFiniteNonZero(out);
+    std::vector<float> flat(out.Rows() * out.Cols());
+    for (size_t r = 0; r < out.Rows(); ++r) {
+      std::copy_n(out.Row(r), out.Cols(), flat.data() + r * out.Cols());
+    }
+    return flat;
+  };
+  const std::vector<float> first = run_once();
+  const VitWorkspace::State* ws_ptr = ws.state.get();
+  ASSERT_NE(ws_ptr, nullptr);
+  EXPECT_EQ(run_once(), first);
+  EXPECT_EQ(ws.state.get(), ws_ptr);
+}
+
 // Verifies that PaliGemma ViT zero-pads trailing token tiles when `seq_len` is
 // not a multiple of `2 * kNF`, and handles multi-layer heterogeneous heads
 // without re-reshaping `vit_K_T` / `vit_V_T`.
 TEST(VitGemma4Test, PaliGemmaTailPaddingAndMultiLayerReshape) {
   ThreadingContext ctx{ThreadingArgs()};
-  MatMulEnv env(ctx);
 
   ModelConfig config(Model::PALIGEMMA2_3B_224, Type::kBF16,
                      PromptWrapping::PALIGEMMA);
@@ -341,55 +409,187 @@ TEST(VitGemma4Test, PaliGemmaTailPaddingAndMultiLayerReshape) {
     vlc.qkv_dim = 64;
   }
 
-  auto weights = std::make_unique<WeightsPtrs>(config);
   std::vector<MatOwner> owners;
-  uint64_t seed = 10;
-  MatPtr* const model_mats[] = {
-      &weights->vit_img_embedding_kernel, &weights->vit_img_embedding_bias,
-      &weights->vit_img_pos_embedding,    &weights->vit_encoder_norm_scale,
-      &weights->vit_encoder_norm_bias,    &weights->vit_img_head_kernel,
-      &weights->vit_img_head_bias,
-  };
-  for (MatPtr* m : model_mats) {
-    AllocateTypedNonZero(*m, ++seed, ctx, owners);
-  }
-  for (size_t i = 0; i < 2; ++i) {
-    LayerWeightsPtrs* vl = weights->VitLayer(i);
-    MatPtr* const layer_mats[] = {
-        &vl->vit.layer_norm_0_scale, &vl->vit.layer_norm_0_bias,
-        &vl->vit.layer_norm_1_scale, &vl->vit.layer_norm_1_bias,
-        &vl->vit.qkv_einsum_w,       &vl->vit.qkv_einsum_b,
-        &vl->vit.attn_out_w,         &vl->vit.attn_out_b,
-        &vl->vit.linear_0_w,         &vl->vit.linear_0_b,
-        &vl->vit.linear_1_w,         &vl->vit.linear_1_b,
-    };
-    for (MatPtr* m : layer_mats) {
-      AllocateTypedNonZero(*m, ++seed, ctx, owners);
-    }
-  }
-
-  ImageTokens image_tokens("image_tokens",
-                           Extents2D(config.vit_config.seq_len,
-                                     config.model_dim),
-                           ctx.allocator, MatPadding::kOdd);
-  image_tokens.AllocateAndAttachRowPtrs(env.row_ptrs);
+  auto weights = AllocateSigLipVitWeights(config, /*seed=*/10, ctx, owners);
   std::vector<float> pixels(28 * 28 * 3, 0.25f);
   Image image;
   image.Set(28, 28, pixels.data());
-
-  TimingInfo timing_info;
-  RuntimeConfig runtime_config;
-  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(config, runtime_config,
-                                             /*seq_len=*/16, *weights, image,
-                                             image_tokens, env, timing_info);
-  ASSERT_EQ(image_tokens.Rows(), 4u);
-  for (size_t r = 0; r < image_tokens.Rows(); ++r) {
-    for (size_t c = 0; c < image_tokens.Cols(); ++c) {
-      ASSERT_TRUE(std::isfinite(image_tokens.Row(r)[c]));
-    }
-  }
+  ExpectVitWorkspaceReuse(ctx, config, *weights, image,
+                          config.vit_config.seq_len);
 }
 
+TEST(VitGemma4Test, WorkspaceReusesAndGrowsCapacity) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  const Image img1 = MakeTestImage(128, 128, /*seed=*/0);
+  const Image img2 = MakeTestImage(128, 128, /*seed=*/1);
+  const Image img_tall = MakeTestImage(100, 200);
+  const Image img_wide = MakeTestImage(200, 100);
+
+  VitWorkspace ws;
+  const std::vector<float> ref_img1 = EncodeFresh(ctx, model, img1, 0, 70);
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 0, 70, &ws), ref_img1);
+  const VitWorkspace::State* first_ptr = ws.state.get();
+  ASSERT_NE(first_ptr, nullptr);
+  EXPECT_EQ(ws.state->num_patches, 36u);
+
+  EXPECT_EQ(EncodeFresh(ctx, model, img2, 0, 70, &ws),
+            EncodeFresh(ctx, model, img2, 0, 70));
+  EXPECT_EQ(ws.state.get(), first_ptr);
+
+  // Smaller patch counts and swapped aspect ratios reuse without reallocating.
+  EXPECT_EQ(EncodeFresh(ctx, model, img_tall, 0, 70, &ws),
+            EncodeFresh(ctx, model, img_tall, 0, 70));
+  EXPECT_EQ(ws.state.get(), first_ptr);
+  EXPECT_EQ(EncodeFresh(ctx, model, img_wide, 0, 70, &ws),
+            EncodeFresh(ctx, model, img_wide, 0, 70));
+  EXPECT_EQ(ws.state.get(), first_ptr);
+
+  // Growing patch count reallocates and keeps high-water mark on smaller calls.
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 70, 70, &ws),
+            EncodeFresh(ctx, model, img1, 70, 70));
+  EXPECT_EQ(ws.state->num_patches, 64u * 9u);
+  const VitWorkspace::State* grown_ptr = ws.state.get();
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 0, 70, &ws), ref_img1);
+  EXPECT_EQ(ws.state.get(), grown_ptr);
+  EXPECT_EQ(ws.state->num_patches, 64u * 9u);
+}
+
+TEST(VitGemma4Test, WorkspaceSharedEnvAndOutput) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  const Image img_tall = MakeTestImage(100, 200);
+  const Image img_sq = MakeTestImage(128, 128, /*seed=*/0);
+
+  VitWorkspace ws;
+  MatMulEnv shared_env(ctx);
+  ImageTokens shared_out("shared_out", Extents2D(70, model.config.model_dim),
+                         ctx.allocator, MatPadding::kOdd);
+  shared_out.AllocateAndAttachRowPtrs(shared_env.row_ptrs);
+  TimingInfo shared_ti;
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+      model.config, RuntimeConfig(), /*seq_len=*/64, *model.weights, img_tall,
+      shared_out, shared_env, shared_ti, &ws);
+  EXPECT_EQ(shared_out.Rows(), 2u);
+  ExpectFiniteNonZero(shared_out);
+  HWY_DYNAMIC_DISPATCH(GenerateImageTokensT)(
+      model.config, RuntimeConfig(), /*seq_len=*/64, *model.weights, img_sq,
+      shared_out, shared_env, shared_ti, &ws);
+  EXPECT_EQ(shared_out.Rows(), 4u);
+  ExpectFiniteNonZero(shared_out);
+}
+
+TEST(VitGemma4Test, WorkspaceMoveSemantics) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  const Image img1 = MakeTestImage(128, 128, /*seed=*/0);
+  const Image img2 = MakeTestImage(128, 128, /*seed=*/1);
+  const Image img_tall = MakeTestImage(100, 200);
+
+  VitWorkspace ws;
+  VitWorkspace moved_ws;
+  const std::vector<float> ref_img1 = EncodeFresh(ctx, model, img1, 0, 70);
+  (void)EncodeFresh(ctx, model, img1, 0, 70, &ws);
+  (void)EncodeFresh(ctx, model, img_tall, 0, 70, &moved_ws);
+  {
+    VitWorkspace tmp = std::move(ws);
+    EXPECT_EQ(ws.state, nullptr);  // NOLINT(bugprone-use-after-move)
+    moved_ws = std::move(tmp);
+  }
+  const VitWorkspace::State* moved_ptr = moved_ws.state.get();
+  VitWorkspace& self_ref = moved_ws;
+  moved_ws = std::move(self_ref);
+  EXPECT_EQ(moved_ws.state.get(), moved_ptr);
+  EXPECT_EQ(EncodeFresh(ctx, model, img2, 0, 70, &moved_ws),
+            EncodeFresh(ctx, model, img2, 0, 70));
+  EXPECT_EQ(moved_ws.state.get(), moved_ptr);
+  EXPECT_EQ(EncodeFresh(ctx, model, img1, 0, 70,
+                        &ws),  // NOLINT(bugprone-use-after-move)
+            ref_img1);
+}
+
+TEST(VitGemma4Test, WorkspaceReallocatesOnConfigOrWorkerChange) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  TestVitModel alt_model(ctx, /*num_layers=*/1, /*seed=*/300, /*model_dim=*/64);
+  const Image img1 = MakeTestImage(128, 128, /*seed=*/0);
+  const Image img2 = MakeTestImage(128, 128, /*seed=*/1);
+
+  VitWorkspace ws;
+  (void)EncodeFresh(ctx, model, img1, 0, 70, &ws);
+  EXPECT_EQ(EncodeFresh(ctx, alt_model, img1, 0, 70, &ws),
+            EncodeFresh(ctx, alt_model, img1, 0, 70));
+  ASSERT_NE(ws.state, nullptr);
+  EXPECT_EQ(ws.state->vit_config.model_dim, 64u);
+  EXPECT_EQ(ws.state->activations.x.Cols(), 64u);
+
+  ThreadingArgs ta_small;
+  ta_small.max_threads = 1;
+  ThreadingContext ctx_small{ta_small};
+  VitWorkspace worker_ws;
+  EXPECT_EQ(EncodeFresh(ctx_small, model, img1, 0, 70, &worker_ws),
+            EncodeFresh(ctx, model, img1, 0, 70));
+  EXPECT_EQ(EncodeFresh(ctx, model, img2, 0, 70, &worker_ws),
+            EncodeFresh(ctx, model, img2, 0, 70));
+  EXPECT_GE(worker_ws.state->max_workers, ctx.pools.MaxWorkers());
+}
+
+// TSan-only regression test for concurrent callers with separate workspaces.
+#if HWY_IS_TSAN
+TEST(VitGemma4Test, WorkspaceConcurrentCallers) {
+  ThreadingContext ctx{ThreadingArgs()};
+  TestVitModel model(ctx, /*num_layers=*/2, /*seed=*/200);
+  const Image img1 = MakeTestImage(128, 128, /*seed=*/0);
+  const Image img2 = MakeTestImage(128, 128, /*seed=*/1);
+  const Image img_tall = MakeTestImage(100, 200);
+  const Image img_wide = MakeTestImage(200, 100);
+
+  ThreadingArgs ta_c;
+  ta_c.max_threads = 1;
+  ThreadingContext ctx_a{ta_c};
+  ThreadingContext ctx_b{ta_c};
+  std::vector<float> out_a, out_b;
+  std::thread t_a([&] {
+    VitWorkspace ws_a;
+    (void)EncodeFresh(ctx_a, model, img_tall, 0, 70, &ws_a);
+    out_a = EncodeFresh(ctx_a, model, img1, 0, 70, &ws_a);
+  });
+  std::thread t_b([&] {
+    VitWorkspace ws_b;
+    (void)EncodeFresh(ctx_b, model, img_wide, 0, 70, &ws_b);
+    out_b = EncodeFresh(ctx_b, model, img2, 0, 70, &ws_b);
+  });
+  t_a.join();
+  t_b.join();
+  EXPECT_EQ(out_a, EncodeFresh(ctx, model, img1, 0, 70));
+  EXPECT_EQ(out_b, EncodeFresh(ctx, model, img2, 0, 70));
+}
+#endif  // HWY_IS_TSAN
+
+TEST(VitGemma4Test, GemmaVlmReusableWorkspace) {
+  ThreadingContext ctx{ThreadingArgs()};
+  ModelConfig config(Model::GEMMA3_4B, Type::kBF16, PromptWrapping::GEMMA_VLM);
+  config.model_dim = 64;
+  config.num_layers = 0;
+  config.layer_configs.clear();
+  config.vit_config.model_dim = 64;
+  config.vit_config.image_size = 896;
+  config.vit_config.patch_width = 14;
+  config.vit_config.seq_len = 4096;  // Required by AvgPool4x4 in PrefillVit.
+  config.vit_config.pool_dim = 4;
+  config.vit_config.layer_configs.resize(1);
+  LayerConfig& vlc = config.vit_config.layer_configs[0];
+  vlc.model_dim = 64;
+  vlc.ff_hidden_dim = 128;
+  vlc.heads = 1;
+  vlc.kv_heads = 1;
+  vlc.qkv_dim = 64;
+
+  std::vector<MatOwner> owners;
+  auto weights = AllocateSigLipVitWeights(config, /*seed=*/50, ctx, owners);
+  ExpectVitWorkspaceReuse(ctx, config, *weights, MakeTestImage(896, 896),
+                          /*out_rows=*/256);
+}
 }  // namespace
 }  // namespace gcpp
 #endif  // HWY_ONCE
