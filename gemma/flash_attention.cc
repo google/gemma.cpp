@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "compression/types.h"  // GEMMA_DISABLED_TARGETS
+#include "gemma/flash_attention_arm_opts.h"
 #include "gemma/flash_structs.h"
 #include "gemma/kv_cache.h"
 #include "gemma/query.h"
@@ -2683,6 +2685,44 @@ void DispatchDispatchTileFlashAttention148(
   HWY_DYNAMIC_DISPATCH(DispatchTileFlashAttention148)(
       params, q, k, v, layer_idx, activations, att_out, qkv_dim, ctx, worker,
       attention_impl);
+}
+
+namespace {
+// Transitional process-wide rollout toggles, defined once here (inside
+// `HWY_ONCE`) so shared builds do not duplicate state across DSOs, and kept as
+// independent relaxed atomics to avoid threading temporary knobs through public
+// attention signatures or losing concurrent per-flag updates.
+constinit std::atomic<bool> g_arm_int8_qk_tile32{false};
+constinit std::atomic<bool> g_arm_int8_sv_contiguous{false};
+constinit std::atomic<bool> g_arm_int8_single_pass_quant{false};
+}  // namespace
+
+ArmInt8FlashAttentionOpts GetArmInt8FlashAttentionOpts() {
+  return {
+      .qk_tile32 = g_arm_int8_qk_tile32.load(std::memory_order_relaxed),
+      .sv_contiguous = g_arm_int8_sv_contiguous.load(std::memory_order_relaxed),
+      .single_pass_quant =
+          g_arm_int8_single_pass_quant.load(std::memory_order_relaxed),
+  };
+}
+
+void SetArmInt8FlashAttentionOpts(const ArmInt8FlashAttentionOpts& opts) {
+  g_arm_int8_qk_tile32.store(opts.qk_tile32, std::memory_order_relaxed);
+  g_arm_int8_sv_contiguous.store(opts.sv_contiguous, std::memory_order_relaxed);
+  g_arm_int8_single_pass_quant.store(opts.single_pass_quant,
+                                     std::memory_order_relaxed);
+}
+
+void SetArmInt8QkTile32(bool enabled) {
+  g_arm_int8_qk_tile32.store(enabled, std::memory_order_relaxed);
+}
+
+void SetArmInt8SvContiguous(bool enabled) {
+  g_arm_int8_sv_contiguous.store(enabled, std::memory_order_relaxed);
+}
+
+void SetArmInt8SinglePassQuant(bool enabled) {
+  g_arm_int8_single_pass_quant.store(enabled, std::memory_order_relaxed);
 }
 
 }  // namespace gcpp
