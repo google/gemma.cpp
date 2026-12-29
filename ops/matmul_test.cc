@@ -34,6 +34,9 @@
 #include <vector>
 
 #include "ops/matmul.h"
+#if GEMMA_ONEDNN_MATMUL
+#include "oneapi/dnnl/dnnl.h"
+#endif  // GEMMA_ONEDNN_MATMUL
 #include "util/basics.h"
 #include "util/mat.h"
 #include "util/threading_context.h"
@@ -826,6 +829,148 @@ void TestBlock4Bias() {
   TestBlock4HoistedLargeMFor<MxFp4Stream>(ctx);
 }
 
+void TestOneDnnStatusCaching() {
+#if GEMMA_ONEDNN_MATMUL
+  if (first_target == 0) first_target = HWY_TARGET;
+  if (HWY_TARGET != first_target) return;
+
+  ThreadingArgs threading_args;
+  ThreadingContext ctx(threading_args);
+
+  constexpr size_t M = 4;
+  constexpr size_t K = 64;
+  constexpr size_t N = 32;
+  const Extents2D A_extents(M, K);
+  const Extents2D B_extents(N, K);
+  const Extents2D C_extents(M, N);
+
+  MatStorageT<BF16> A = GenerateMat<BF16>(A_extents, MatPadding::kOdd, ctx);
+  MatStorageT<BF16> BT =
+      GenerateTransposedMat<BF16>(B_extents, MatPadding::kPacked, ctx);
+  MatStorageT<float> C_slow("C_slow", C_extents, ctx.allocator,
+                            MatPadding::kOdd);
+
+  MatMulEnv env(ctx);
+  env.print_config = false;
+  env.print_best = false;
+  MatMulSlow(A, BT, /*add_row=*/nullptr, env, C_slow);
+
+  // Non-strided C layouts must fall back to Highway without marking the shared
+  // MMPerKey as kNotSupported:
+  //  - {0, 1, 4, 3}: breaks regularity only at row m = 2.
+  //  - {0, 1, 2, 4}: breaks regularity only at the last row m = M - 1.
+  //  - {3, 2, 1, 0}: negative leading dimension (ldc < N).
+  MatStorageT<float> C_backing("C_backing", Extents2D(M + 1, N), ctx.allocator,
+                               MatPadding::kOdd);
+  MatStorageT<float> C_unshuffled("C_unshuffled", C_extents, ctx.allocator,
+                                  MatPadding::kOdd);
+  const size_t perms[3][M] = {{0, 1, 4, 3}, {0, 1, 2, 4}, {3, 2, 1, 0}};
+  MMOptions options;
+  for (const auto& perm : perms) {
+    MatPtrT<float> C_nonstrided("C_nonstrided", C_extents);
+    uint8_t* nonstrided_ptrs[M];
+    for (size_t r = 0; r < M; ++r) {
+      nonstrided_ptrs[r] = reinterpret_cast<uint8_t*>(C_backing.Row(perm[r]));
+    }
+    C_nonstrided.AttachRowPtrs(nonstrided_ptrs);
+
+    MMPerKey* per_key =
+        MatMulStatic(A, BT, /*add=*/nullptr, env, C_nonstrided, options);
+    HWY_ASSERT(per_key->onednn_status == OneDnnStatus::kUnknown);
+    for (size_t r = 0; r < M; ++r) {
+      hwy::CopyBytes(C_backing.Row(perm[r]), C_unshuffled.Row(r),
+                     N * sizeof(float));
+    }
+    AssertClose(A, BT, C_slow, C_unshuffled, ctx.allocator, env.row_ptrs,
+                __LINE__);
+  }
+
+  // First regularly strided call (using packed C with exact boundary ldc == N)
+  // resolves kUnknown to kSupported (when BF16 JIT is available) or
+  // kNotSupported (when oneDNN only offers a "ref:" fallback).
+  MatStorageT<float> C_packed("C_packed", C_extents, ctx.allocator,
+                              MatPadding::kPacked);
+  C_packed.AllocateAndAttachRowPtrs(env.row_ptrs);
+  MMPerKey* per_key =
+      MatMulStatic(A, BT, /*add=*/nullptr, env, C_packed, options);
+  const OneDnnStatus resolved = per_key->onednn_status;
+#if HWY_ARCH_X86_64
+  const dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
+  const bool has_bf16_jit =
+      (isa & dnnl_cpu_isa_avx512_core_bf16) == dnnl_cpu_isa_avx512_core_bf16 ||
+      (isa & dnnl_cpu_isa_avx2_vnni_2) == dnnl_cpu_isa_avx2_vnni_2;
+  const OneDnnStatus expected =
+      has_bf16_jit ? OneDnnStatus::kSupported : OneDnnStatus::kNotSupported;
+  HWY_ASSERT(resolved == expected);
+#else
+  HWY_ASSERT(resolved != OneDnnStatus::kUnknown);
+#endif
+  if (resolved == OneDnnStatus::kSupported) {
+    HWY_ASSERT(!env.per_cluster[0].onednn_weights.empty());
+  } else {
+    HWY_ASSERT(env.per_cluster[0].onednn_weights.empty());
+  }
+  AssertClose(A, BT, C_slow, C_packed, ctx.allocator, env.row_ptrs, __LINE__);
+
+  // Repeated strided call (with odd padding, ldc > N) keeps the cached status.
+  MatStorageT<float> C_strided("C_strided", C_extents, ctx.allocator,
+                               MatPadding::kOdd);
+  C_strided.AllocateAndAttachRowPtrs(env.row_ptrs);
+  per_key = MatMulStatic(A, BT, /*add=*/nullptr, env, C_strided, options);
+  HWY_ASSERT(per_key->onednn_status == resolved);
+  AssertClose(A, BT, C_slow, C_strided, ctx.allocator, env.row_ptrs, __LINE__);
+
+  // Non-strided C after resolution must not overwrite kSupported.
+  {
+    MatPtrT<float> C_nonstrided("C_nonstrided", C_extents);
+    uint8_t* nonstrided_ptrs[M];
+    for (size_t r = 0; r < M; ++r) {
+      nonstrided_ptrs[r] = reinterpret_cast<uint8_t*>(C_backing.Row(M - 1 - r));
+    }
+    C_nonstrided.AttachRowPtrs(nonstrided_ptrs);
+    per_key = MatMulStatic(A, BT, /*add=*/nullptr, env, C_nonstrided, options);
+    HWY_ASSERT(per_key->onednn_status == resolved);
+    for (size_t r = 0; r < M; ++r) {
+      hwy::CopyBytes(C_backing.Row(M - 1 - r), C_unshuffled.Row(r),
+                     N * sizeof(float));
+    }
+    AssertClose(A, BT, C_slow, C_unshuffled, ctx.allocator, env.row_ptrs,
+                __LINE__);
+  }
+
+  // Short-circuit verification: once kNotSupported is cached for a key,
+  // MatMul must skip DoMatMul_OneDnn entirely (even on BF16-JIT-capable CPUs).
+  // M = 1 and M = 2 share BucketM == 3, so M = 1 creates the key untouched.
+  MatMulEnv env_skip(ctx);
+  env_skip.print_config = false;
+  env_skip.print_best = false;
+  MatStorageT<BF16> A1 = GenerateMat<BF16>(Extents2D(1, K), MatPadding::kOdd,
+                                           ctx);
+  MatStorageT<float> C1("C1", Extents2D(1, N), ctx.allocator, MatPadding::kOdd);
+  C1.AllocateAndAttachRowPtrs(env_skip.row_ptrs);
+  MMPerKey* key_skip =
+      MatMulStatic(A1, BT, /*add=*/nullptr, env_skip, C1, options);
+  HWY_ASSERT(key_skip->onednn_status == OneDnnStatus::kUnknown);
+  HWY_ASSERT(env_skip.per_cluster[0].onednn_weights.empty());
+
+  key_skip->onednn_status = OneDnnStatus::kNotSupported;
+
+  MatStorageT<BF16> A2 = GenerateMat<BF16>(Extents2D(2, K), MatPadding::kOdd,
+                                           ctx);
+  MatStorageT<float> C2_slow("C2_slow", Extents2D(2, N), ctx.allocator,
+                             MatPadding::kOdd);
+  MatStorageT<float> C2("C2", Extents2D(2, N), ctx.allocator, MatPadding::kOdd);
+  C2.AllocateAndAttachRowPtrs(env_skip.row_ptrs);
+  MatMulSlow(A2, BT, /*add_row=*/nullptr, env_skip, C2_slow);
+
+  MMPerKey* key_after =
+      MatMulStatic(A2, BT, /*add=*/nullptr, env_skip, C2, options);
+  HWY_ASSERT(key_after->onednn_status == OneDnnStatus::kNotSupported);
+  HWY_ASSERT(env_skip.per_cluster[0].onednn_weights.empty());
+  AssertClose(A2, BT, C2_slow, C2, ctx.allocator, env_skip.row_ptrs, __LINE__);
+#endif  // GEMMA_ONEDNN_MATMUL
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace gcpp
@@ -839,6 +984,7 @@ HWY_BEFORE_TEST(MatMulTest);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestTiny);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestMxFp4EdgeCases);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestBlock4Bias);
+HWY_EXPORT_AND_TEST_P(MatMulTest, TestOneDnnStatusCaching);
 HWY_EXPORT_AND_TEST_P(MatMulTest, TestAllMatMul);
 HWY_AFTER_TEST();
 

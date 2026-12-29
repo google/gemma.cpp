@@ -140,7 +140,7 @@ void BenchMatMul(size_t M, size_t K, size_t N, bool add, MatMulEnv& env) {
 #if GEMMA_ONEDNN_MATMUL
     // oneDNN has no autotune sweep; exclude only the first (JIT + weight
     // reorder) call, whose cost is amortized by the primitive/weights caches.
-    if (per_key->onednn_built) {
+    if (per_key->onednn_status == OneDnnStatus::kSupported) {
       done = done || !first_onednn_call;
       first_onednn_call = false;
     }
