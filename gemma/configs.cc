@@ -288,6 +288,9 @@ static ModelConfig ConfigGemma3_4B_LM() {
   config.num_layers = 34;
   config.layer_configs = {config.num_layers, layer_config};
   config.query_scale = QueryScaleType::SqrtKeySize;
+  // Global layers: base 1e6 with positions divided by 8.
+  config.use_global_timescale = true;
+  config.global_rope_scale = 8.0f;
   // interleaved local / global attention
   config.attention_window_sizes = RepeatedAttentionWindowSizes<34, 6>(
       {1024, 1024, 1024, 1024, 1024, config.max_seq_len});
@@ -338,6 +341,9 @@ static ModelConfig ConfigGemma3_12B_LM() {
   config.num_layers = 48;
   config.layer_configs = {config.num_layers, layer_config};
   config.query_scale = QueryScaleType::SqrtKeySize;
+  // Global layers: base 1e6 with positions divided by 8.
+  config.use_global_timescale = true;
+  config.global_rope_scale = 8.0f;
   // interleaved local / global attention
   config.attention_window_sizes = RepeatedAttentionWindowSizes<48, 6>(
       {1024, 1024, 1024, 1024, 1024, config.max_seq_len});
@@ -388,6 +394,9 @@ static ModelConfig ConfigGemma3_27B_LM() {
   config.num_layers = 62;
   config.layer_configs = {config.num_layers, layer_config};
   config.query_scale = QueryScaleType::SqrtKeySize;
+  // Global layers: base 1e6 with positions divided by 8.
+  config.use_global_timescale = true;
+  config.global_rope_scale = 8.0f;
   // interleaved local / global attention
   config.attention_window_sizes = RepeatedAttentionWindowSizes<62, 6>(
       {1024, 1024, 1024, 1024, 1024, config.max_seq_len});
@@ -1237,6 +1246,7 @@ bool ModelConfig::TestEqual(const ModelConfig& other, bool print) const {
   b.scale_base_names = a.scale_base_names;
   b.rope_theta = a.rope_theta;
   b.global_rope_theta = a.global_rope_theta;
+  b.global_rope_scale = a.global_rope_scale;
   for (size_t i = 0; i < b.layer_configs.size(); ++i) {
     b.layer_configs[i].optimized_gating = a.layer_configs[i].optimized_gating;
   }

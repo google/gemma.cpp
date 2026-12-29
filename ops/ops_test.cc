@@ -914,6 +914,31 @@ void TestTopK() {
   }
 }
 
+// The global-layer RoPE table of Gemma 3 4B/12B/27B must match the reference:
+// base 1e6 and positions divided by 8 (HF `rope_scaling` linear, factor 8).
+void TestGemma3GlobalInvTimescale() {
+  ThreadingContext& ctx = Ctx();
+  for (const Model model : {Model::GEMMA3_4B, Model::GEMMA3_4B_LM,
+                            Model::GEMMA3_12B_LM, Model::GEMMA3_27B_LM}) {
+    const ModelConfig config(model, Type::kSFP, ChooseWrapping(model));
+    RuntimeConfig runtime_config;
+    std::vector<hwy::AlignedFreeUniquePtr<uint8_t*[]>> row_ptrs;
+    AttentionActivations activations(
+        config, config.layer_configs[0], /*batch_size=*/1, /*seq_len=*/64,
+        runtime_config, ctx.pools.MaxWorkers(), ctx.allocator, row_ptrs);
+    // Global layers select the global table.
+    ASSERT_TRUE(config.use_global_timescale) << config.display_name;
+    const size_t head_dim = config.layer_configs[0].qkv_dim;
+    const float* inv = activations.inv_timescale_global.PackedScale1();
+    for (size_t i = 0; i < head_dim / 2; ++i) {
+      const double expected =
+          1.0 / (8.0 * std::pow(1e6, 2.0 * i / static_cast<double>(head_dim)));
+      EXPECT_NEAR(inv[i], expected, 1e-6 * expected)
+          << config.display_name << " i=" << i;
+    }
+  }
+}
+
 void TestPackTokenAndProb() {
   double packed1 = PackTokenAndProb(10, 0.96f);
   TokenAndProb unpacked1 = UnpackTokenAndProb(packed1);
@@ -954,6 +979,7 @@ HWY_EXPORT_AND_TEST_P(OpsTest, TestLayerNormSimple);
 HWY_EXPORT_AND_TEST_P(OpsTest, TestSampleTopK);
 HWY_EXPORT_AND_TEST_P(OpsTest, TestTopK);
 HWY_EXPORT_AND_TEST_P(OpsTest, TestPackTokenAndProb);
+HWY_EXPORT_AND_TEST_P(OpsTest, TestGemma3GlobalInvTimescale);
 HWY_AFTER_TEST();
 
 }  // namespace gcpp

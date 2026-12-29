@@ -288,6 +288,21 @@ static int DeduceLayerTypes(const BlobReader& reader) {
   return layer_types;
 }
 
+// Gemma 3 models whose global layers use base 1e6 with positions divided by 8.
+static bool IsGemma3WithScaledGlobalRope(Model model) {
+  switch (model) {
+    case Model::GEMMA3_4B:
+    case Model::GEMMA3_4B_LM:
+    case Model::GEMMA3_12B:
+    case Model::GEMMA3_12B_LM:
+    case Model::GEMMA3_27B:
+    case Model::GEMMA3_27B_LM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // `wrapping_override` is forwarded from the command line. For pre-2025 files
 // without `ModelConfig`, it is the only way to force PT.
 static ModelConfig ReadOrDeduceConfig(BlobReader& reader,
@@ -343,6 +358,18 @@ static ModelConfig ReadOrDeduceConfig(BlobReader& reader,
           "Consider re-exporting the model to avoid this warning.",
           ModelPrefix(config.model));
       config.final_cap = 30.0f;
+    }
+    // Gemma 3 4B/12B/27B checkpoints exported with older configs lack the
+    // global RoPE scale, and the text-only variants also stored
+    // use_global_timescale=false.
+    if (IsGemma3WithScaledGlobalRope(config.model) &&
+        (!config.use_global_timescale || config.global_rope_scale == 1.0f)) {
+      HWY_WARN(
+          "Gemma 3 model %s was exported without the global RoPE settings; "
+          "overriding. Consider re-exporting the model to avoid this warning.",
+          ModelPrefix(config.model));
+      config.use_global_timescale = true;
+      config.global_rope_scale = 8.0f;
     }
     config.Validate();
     // We trust the deserialized config, but checking helps to validate the

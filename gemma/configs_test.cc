@@ -402,4 +402,26 @@ TEST(ConfigsTest, Gemma4FinalCap) {
   EXPECT_FLOAT_EQ(gemma3.final_cap, 0.0f);
 }
 
+// Gemma 3 4B/12B/27B global layers use base 1e6 with positions divided by 8
+// (`global_scale_factor=8.0` in the JAX reference, `rope_scaling` linear 8.0
+// in HF). Gemma 3 1B uses base 1e6 without scaling.
+TEST(ConfigsTest, Gemma3GlobalRopeMatchesReference) {
+  constexpr Model kScaledModels[] = {
+      Model::GEMMA3_4B,     Model::GEMMA3_4B_LM, Model::GEMMA3_12B,
+      Model::GEMMA3_12B_LM, Model::GEMMA3_27B,   Model::GEMMA3_27B_LM,
+  };
+  for (const Model model : kScaledModels) {
+    const ModelConfig config(model, Type::kSFP, ChooseWrapping(model));
+    EXPECT_TRUE(config.use_global_timescale) << config.display_name;
+    EXPECT_FLOAT_EQ(config.global_rope_theta, 1e6f) << config.display_name;
+    EXPECT_FLOAT_EQ(config.global_rope_scale, 8.0f) << config.display_name;
+    EXPECT_FLOAT_EQ(config.rope_theta, 1e4f) << config.display_name;
+  }
+
+  const ModelConfig gemma3_1b(Model::GEMMA3_1B, Type::kSFP,
+                              ChooseWrapping(Model::GEMMA3_1B));
+  EXPECT_TRUE(gemma3_1b.use_global_timescale);
+  EXPECT_FLOAT_EQ(gemma3_1b.global_rope_scale, 1.0f);
+}
+
 }  // namespace gcpp

@@ -724,6 +724,7 @@ struct ModelConfig : public IFields {
     }
 
     visitor(global_rope_theta);
+    visitor(global_rope_scale);
 
     // Append new fields here, then update `python/configs.cc`.
   }
@@ -951,6 +952,10 @@ struct ModelConfig : public IFields {
   // RoPE base frequency for global attention layers. Appended to VisitFields
   // for serialization compatibility.
   float global_rope_theta = 1000000.0f;
+  // Linear RoPE scaling for global attention layers: positions are divided by
+  // this factor (HF `rope_scaling` type "linear"). 8 for Gemma 3 4B/12B/27B.
+  // Appended to VisitFields for serialization compatibility.
+  float global_rope_scale = 1.0f;
   // DeepSeek V4: separate base frequency for compressed-attention layers
   // (query, window keys and compressed keys all use this on those layers).
   // 0 = same as rope_theta.
