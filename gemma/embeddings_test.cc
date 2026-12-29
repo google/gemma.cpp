@@ -335,6 +335,17 @@ TEST(EmbeddingGemma2Test, WrapVLMBoundaryTokens) {
             (std::vector<int>{255999, -2, -2, 258882}));
 }
 
+// Gemma 4 surrounds each image with a single "\n\n" (token 108) on each side,
+// as in the reference `add_variable_extra_tokens_for_images` (107 is "\n").
+TEST(Gemma4ChatTemplateTest, WrapVLMBoundaryTokens) {
+  GemmaTokenizer tokenizer(std::make_unique<StubTokenizer>());
+  for (const Model model : {Model::GEMMA4_2B, Model::GEMMA4_E4B}) {
+    GemmaChatTemplate tmpl(tokenizer, model);
+    EXPECT_EQ(tmpl.WrapVLM({10, 20}, /*image_batch_size=*/3),
+              (std::vector<int>{10, 20, 108, 255999, -2, -2, -2, 258882, 108}));
+  }
+}
+
 TEST(EmbeddingGemma2Test, VisionEmbedding) {
   ThreadingContext ctx{ThreadingArgs()};
   MatMulEnv env(ctx);
