@@ -332,6 +332,7 @@ cc_library(
         "tokenizer/sentencepiece_tokenizer.h",
         "tokenizer/tokenizer.h",
     ],
+    textual_hdrs = ["deepseek/dsv4_unicode_ranges.inc"],
     deps = [
         ":basics",
         ":configs",
