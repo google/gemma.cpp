@@ -201,7 +201,6 @@ class GemmaModel {
     config.temperature = temperature;
     config.verbosity = 0;
     config.accept_token = accept;
-    config.image_tokens = image_tokens_.get();
     std::vector<int> tokens;
     if (!prompt_tokens.empty()) {
       if (!prompt.empty()) {
@@ -229,7 +228,8 @@ class GemmaModel {
     };
     config.stream_token = stream_token;
     gcpp::TimingInfo timing_info = {.verbosity = 0};
-    model.Generate(config, tokens, /*pos=*/0, prefix_end, env_.MutableKVCache(),
+    model.Generate(config, gcpp::PromptInput(tokens, image_tokens_.get()),
+                   /*pos=*/0, prefix_end, env_.MutableKVCache(),
                    env_.MutableEnv(), timing_info);
     std::string response;
     model.Tokenizer().Decode(response_tokens, &response);

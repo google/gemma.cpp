@@ -24,6 +24,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "compression/types.h"
 #include "gemma/configs.h"
@@ -176,10 +177,6 @@ struct RuntimeConfig {
   LayersOutputFunc layers_output;  // if not empty, called after each layer.
   ActivationsObserverFunc activations_observer;  // if set, called per-layer.
 
-  // If not empty, these point to the image tokens and are used in the
-  // PaliGemma prefix-LM style attention.
-  const ImageTokens* image_tokens = nullptr;
-
   // Whether to use thread spinning to reduce barrier synchronization latency.
   // Mutable so we can change kDefault to kTrue/kFalse during Generate, because
   // RuntimeConfig is const there and is not passed to the Gemma ctor. This
@@ -211,14 +208,28 @@ struct RuntimeConfig {
   // decoding (whose prefill pairs each token with its successor).
   bool prefill_last_token = false;
 
-  // Embedding output dimension truncation (0 = full dimension). Only consulted
-  // by `Gemma::ComputeEmbedding`.
+  // Output dimension truncation for embedding models (0 = full dimension).
   size_t embed_dim = 0;
 
   // Max soft image tokens for Gemma 4 ViT (0 = model default; supported:
   // 70, 140, 280). Callers must size `image_tokens` to at least
   // `EffectiveMaxImageTokens`.
   size_t max_image_tokens = 0;
+};
+
+// Prompt input shared by `Generate` and `ComputeEmbedding(s)`: tokenized text
+// and optional pre-computed image tokens for multimodal models.
+struct PromptInput {
+  PromptTokens tokens;
+  const ImageTokens* image_tokens = nullptr;
+
+  PromptInput() = default;
+  PromptInput(PromptTokens tokens, const ImageTokens* image_tokens = nullptr)
+      : tokens(tokens), image_tokens(image_tokens) {}
+  PromptInput(const std::vector<int>& tokens,
+              const ImageTokens* image_tokens = nullptr)
+      : tokens(tokens), image_tokens(image_tokens) {}
+  PromptInput(const std::vector<int>&&, const ImageTokens* = nullptr) = delete;
 };
 
 struct InferenceArgs : public ArgsBase<InferenceArgs> {

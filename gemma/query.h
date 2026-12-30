@@ -39,6 +39,7 @@ struct T5GemmaEncoderCache {
 
 struct PerQuery {
   PromptTokens prompt;
+  const ImageTokens* image_tokens = nullptr;
 
   // Position in the KV cache: initially zero for the first turn, or when
   // multi-turn is NOT desired. Incremented by prefill and `StreamAndUpdateEOS`.
@@ -66,13 +67,14 @@ struct AllQueries {
   AllQueries() = default;
 
   // For `GenerateSingleT`: same prompt/pos, replicated for each KV cache.
-  AllQueries(const PromptTokens& prompt, size_t pos, size_t prefix_end,
+  AllQueries(const PromptInput& prompt, size_t pos, size_t prefix_end,
              const hwy::Span<KVCachePtr>& kv_caches) {
     per_query_.reserve(kv_caches.size());
     for (size_t i = 0; i < kv_caches.size(); ++i) {
       HWY_ASSERT(kv_caches[i].SeqLen() == kv_caches[0].SeqLen());
       per_query_.push_back(PerQuery{
-          .prompt = prompt,
+          .prompt = prompt.tokens,
+          .image_tokens = prompt.image_tokens,
           .mutable_pos = pos,
           .initial_pos = pos,
           .prefix_end = prefix_end,
@@ -81,13 +83,14 @@ struct AllQueries {
     }
   }
 
-  AllQueries(const PromptTokens& prompt, size_t pos, size_t prefix_end,
+  AllQueries(const PromptInput& prompt, size_t pos, size_t prefix_end,
              const hwy::Span<KVCache>& kv_caches) {
     per_query_.reserve(kv_caches.size());
     for (size_t i = 0; i < kv_caches.size(); ++i) {
       HWY_ASSERT(kv_caches[i].SeqLen() == kv_caches[0].SeqLen());
       per_query_.push_back(PerQuery{
-          .prompt = prompt,
+          .prompt = prompt.tokens,
+          .image_tokens = prompt.image_tokens,
           .mutable_pos = pos,
           .initial_pos = pos,
           .prefix_end = prefix_end,
@@ -188,6 +191,9 @@ class QBatch {
   // Accessor functions to bridge the previous SoA and current AoS layout.
   const PromptTokens& Prompt(size_t qi) const {
     return queries_[QueryIdx(qi)].prompt;
+  }
+  const ImageTokens* GetImageTokens(size_t qi) const {
+    return queries_[QueryIdx(qi)].image_tokens;
   }
   size_t Pos(size_t qi) const { return queries_[QueryIdx(qi)].mutable_pos; }
   size_t& MutablePos(size_t qi) { return queries_[QueryIdx(qi)].mutable_pos; }

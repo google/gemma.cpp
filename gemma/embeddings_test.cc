@@ -43,18 +43,29 @@ namespace gcpp {
 namespace HWY_NAMESPACE {
 
 // Defined in gemma.cc.
+void GenerateSingleT(const PromptInput& prompt, size_t pos, size_t prefix_end,
+                     const ModelConfig& config,
+                     const RuntimeConfig& runtime_config,
+                     const AesCtrEngine& engine, uint64_t rng_stream_base,
+                     const WeightsPtrs& weights, KVCache& kv_cache,
+                     MatMulEnv& env, TimingInfo& timing_info);
+void GenerateBatchT(const ModelConfig& config,
+                    const RuntimeConfig& runtime_config,
+                    const AesCtrEngine& engine, uint64_t rng_stream_base,
+                    const WeightsPtrs& weights, AllQueries& all_queries,
+                    MatMulEnv& env, TimingInfo& timing_info);
 void GenerateImageTokensT(const ModelConfig& config,
                           const RuntimeConfig& runtime_config, size_t seq_len,
                           const WeightsPtrs& weights, const Image& image,
                           ImageTokens& image_tokens, MatMulEnv& env,
                           TimingInfo& timing_info, VitWorkspace* workspace);
 void ComputeEmbeddingT(const RuntimeConfig& runtime_config_in,
-                       const PromptTokens& prompt, const ModelConfig& config,
+                       const PromptInput& input, const ModelConfig& config,
                        const InferenceArgs& inference,
                        const WeightsPtrs& weights,
                        hwy::AlignedVector<float>& embedding, MatMulEnv& env);
 void ComputeEmbeddingsT(const RuntimeConfig& runtime_config_in,
-                        hwy::Span<const PromptTokens> prompts,
+                        hwy::Span<const PromptInput> inputs,
                         const ModelConfig& config,
                         const InferenceArgs& inference,
                         const WeightsPtrs& weights,
@@ -69,6 +80,8 @@ HWY_AFTER_NAMESPACE();
 namespace gcpp {
 namespace {
 
+HWY_EXPORT(GenerateSingleT);
+HWY_EXPORT(GenerateBatchT);
 HWY_EXPORT(GenerateImageTokensT);
 HWY_EXPORT(ComputeEmbeddingT);
 HWY_EXPORT(ComputeEmbeddingsT);
@@ -222,34 +235,34 @@ void CheckBatchedMatchesSingle(const std::vector<size_t>& lengths) {
 
   const std::vector<std::vector<int>> storage =
       MakePrompts(lengths, model.config.vocab_size);
-  std::vector<PromptTokens> prompts;
-  for (const std::vector<int>& p : storage) prompts.emplace_back(p);
+  std::vector<PromptInput> inputs;
+  for (const std::vector<int>& p : storage) inputs.emplace_back(p);
 
   // Reuses one workspace: grows from 1 prompt to all, then reuses for 2.
   EmbeddingsWorkspace workspace;
   std::vector<hwy::AlignedVector<float>> batched;
   HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-      runtime_config, hwy::Span<const PromptTokens>(prompts.data(), 1),
+      runtime_config, hwy::Span<const PromptInput>(inputs.data(), 1),
       model.config, inference, *model.weights, batched, env, &workspace);
   HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-      runtime_config, hwy::Span<const PromptTokens>(prompts), model.config,
+      runtime_config, hwy::Span<const PromptInput>(inputs), model.config,
       inference, *model.weights, batched, env, &workspace);
-  ASSERT_EQ(batched.size(), prompts.size());
+  ASSERT_EQ(batched.size(), inputs.size());
   const Activations* acts_ptr = workspace.activations.get();
   const KVCache* kv_ptr = workspace.kv_caches.data();
 
   std::vector<hwy::AlignedVector<float>> sub;
   HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-      runtime_config, hwy::Span<const PromptTokens>(prompts.data(), 2),
+      runtime_config, hwy::Span<const PromptInput>(inputs.data(), 2),
       model.config, inference, *model.weights, sub, env, &workspace);
   EXPECT_EQ(workspace.activations.get(), acts_ptr);
   EXPECT_EQ(workspace.kv_caches.data(), kv_ptr);
   EXPECT_GT(Cosine(batched[0], sub[0]), 0.9999);
   EXPECT_GT(Cosine(batched[1], sub[1]), 0.9999);
 
-  for (size_t p = 0; p < prompts.size(); ++p) {
+  for (size_t p = 0; p < inputs.size(); ++p) {
     hwy::AlignedVector<float> single;
-    HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, prompts[p],
+    HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, inputs[p],
                                             model.config, inference,
                                             *model.weights, single, env);
     EXPECT_EQ(single.size(), kEmbeddingGemma2Dim);
@@ -280,11 +293,11 @@ TEST(EmbeddingGemma2Test, MatryoshkaTruncation) {
 
   const std::vector<std::vector<int>> storage =
       MakePrompts({19, 37}, model.config.vocab_size);
-  std::vector<PromptTokens> prompts;
-  for (const std::vector<int>& p : storage) prompts.emplace_back(p);
+  std::vector<PromptInput> inputs;
+  for (const std::vector<int>& p : storage) inputs.emplace_back(p);
 
   hwy::AlignedVector<float> full;
-  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(RuntimeConfig(), prompts[0],
+  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(RuntimeConfig(), inputs[0],
                                           model.config, inference,
                                           *model.weights, full, env);
   ASSERT_EQ(full.size(), kEmbeddingGemma2Dim);
@@ -296,7 +309,7 @@ TEST(EmbeddingGemma2Test, MatryoshkaTruncation) {
 
     hwy::AlignedVector<float> single;
     HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(
-        cfg, prompts[0], model.config, inference, *model.weights, single, env);
+        cfg, inputs[0], model.config, inference, *model.weights, single, env);
     ASSERT_EQ(single.size(), expected_dim);
     EXPECT_NEAR(NormSquared(single), 1.0, 1e-5);
     EXPECT_GT(Cosine(single, hwy::Span<const float>(full.data(), expected_dim)),
@@ -305,7 +318,7 @@ TEST(EmbeddingGemma2Test, MatryoshkaTruncation) {
 
     std::vector<hwy::AlignedVector<float>> batched;
     HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-        cfg, hwy::Span<const PromptTokens>(prompts), model.config, inference,
+        cfg, hwy::Span<const PromptInput>(inputs), model.config, inference,
         *model.weights, batched, env, /*workspace=*/nullptr);
     ASSERT_EQ(batched[0].size(), expected_dim);
     EXPECT_NEAR(NormSquared(batched[0]), 1.0, 1e-5);
@@ -373,14 +386,13 @@ TEST(EmbeddingGemma2Test, VisionEmbedding) {
       ++stream_calls;
       return true;
     };
-    runtime_config.image_tokens = &image_tokens;
     InferenceArgs inference;
     inference.seq_len = 64;
 
     hwy::AlignedVector<float> emb;
     HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(
-        runtime_config, PromptTokens(prompt_vec), model.config, inference,
-        *model.weights, emb, env);
+        runtime_config, PromptInput(prompt_vec, &image_tokens), model.config,
+        inference, *model.weights, emb, env);
     EXPECT_EQ(stream_calls, 0);
     return emb;
   };
@@ -444,12 +456,11 @@ TEST(EmbeddingGemma2Test, VisionEmbeddingCornerCaseSizes) {
     std::vector<int> prompt_vec = {BOS_ID};
     prompt_vec.insert(prompt_vec.end(), image_tokens.Rows(), -2);
     prompt_vec.push_back(1);
-    runtime_config.image_tokens = &image_tokens;
 
     hwy::AlignedVector<float> emb;
     HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(
-        runtime_config, PromptTokens(prompt_vec), model.config, inference,
-        *model.weights, emb, env);
+        runtime_config, PromptInput(prompt_vec, &image_tokens), model.config,
+        inference, *model.weights, emb, env);
     ASSERT_EQ(emb.size(), kEmbeddingGemma2Dim) << tc.width << "x" << tc.height;
     for (float v : emb) {
       ASSERT_TRUE(std::isfinite(v)) << tc.width << "x" << tc.height;
@@ -458,7 +469,7 @@ TEST(EmbeddingGemma2Test, VisionEmbeddingCornerCaseSizes) {
   }
 }
 
-TEST(EmbeddingGemma2Test, BatchedTextOnlyAndImageTokensGuard) {
+TEST(EmbeddingGemma2Test, BatchedTextOnly) {
   ThreadingContext ctx{ThreadingArgs()};
   MatMulEnv env(ctx);
   TestModel model(ctx, Model::EMBEDDING_GEMMA2, PromptWrapping::GEMMA_IT);
@@ -469,30 +480,191 @@ TEST(EmbeddingGemma2Test, BatchedTextOnlyAndImageTokensGuard) {
 
   const std::vector<int> p0 = {BOS_ID, 10, 20, 30, 1};
   const std::vector<int> p1 = {BOS_ID, 40, 50, 1};
-  const std::vector<PromptTokens> prompts = {PromptTokens(p0),
-                                             PromptTokens(p1)};
+  const std::vector<PromptInput> inputs = {{p0}, {p1}};
 
   hwy::AlignedVector<float> single0;
-  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, prompts[0],
+  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, inputs[0],
                                           model.config, inference,
                                           *model.weights, single0, env);
   std::vector<hwy::AlignedVector<float>> batched;
   HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-      runtime_config, prompts, model.config, inference, *model.weights, batched,
+      runtime_config, inputs, model.config, inference, *model.weights, batched,
       env, /*workspace=*/nullptr);
   ASSERT_EQ(batched.size(), 2u);
   EXPECT_NEAR(NormSquared(batched[0]), 1.0, 1e-5);
   EXPECT_NEAR(NormSquared(batched[1]), 1.0, 1e-5);
   EXPECT_GT(Cosine(single0, batched[0]), 0.9999);
+}
 
-  ImageTokens image_tokens("image_tokens",
-                           Extents2D(1, model.config.model_dim), ctx.allocator,
-                           MatPadding::kOdd);
-  runtime_config.image_tokens = &image_tokens;
-  EXPECT_DEATH(HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
-                   runtime_config, prompts, model.config, inference,
-                   *model.weights, batched, env, /*workspace=*/nullptr),
-               "image_tokens == nullptr");
+ImageTokens MakeImageTokens(size_t rows, size_t cols, int offset,
+                            ThreadingContext& ctx) {
+  ImageTokens tokens("image_tokens", Extents2D(rows, cols), ctx.allocator,
+                     MatPadding::kOdd);
+  for (size_t r = 0; r < rows; ++r) {
+    float* row = tokens.Row(r);
+    for (size_t c = 0; c < cols; ++c) {
+      row[c] =
+          static_cast<float>(((r * cols + c) * 5 + offset) % 251 - 125) * 0.01f;
+    }
+  }
+  return tokens;
+}
+
+// Verifies `GenerateBatchT` honors distinct per-query `ImageTokens` (including
+// `qbatch.Size() > max_prompt_size`, which exercises the `all_text_only` guard
+// in `PrefillTBatchOrQBatch`) and matches `GenerateSingleT`.
+TEST(EmbeddingGemma2Test, GenerateBatchPerQueryImageTokens) {
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+  TestModel model(ctx, Model::EMBEDDING_GEMMA2, PromptWrapping::GEMMA_PT);
+  const ImageTokens img_a =
+      MakeImageTokens(1, model.config.model_dim, /*offset=*/0, ctx);
+  const ImageTokens img_b =
+      MakeImageTokens(1, model.config.model_dim, /*offset=*/97, ctx);
+
+  const std::vector<std::vector<int>> prompts = {
+      {BOS_ID, -2, 10},
+      {BOS_ID, 20, 30},
+      {BOS_ID, -2, 10},
+      {BOS_ID, -2, 10},
+  };
+  const std::vector<const ImageTokens*> images = {&img_a, nullptr, &img_b,
+                                                  &img_a};
+  const size_t kNumQueries = prompts.size();
+
+  InferenceArgs inference;
+  inference.seq_len = 64;
+  RuntimeConfig base_rc = {
+      .max_generated_tokens = 2,
+      .prefill_tbatch_size = 16,
+      .decode_qbatch_size = kNumQueries,
+      .temperature = 0.0f,
+      .top_k = 1,
+      .verbosity = 0,
+  };
+  const AesCtrEngine engine(/*deterministic=*/true);
+
+  std::vector<KVCache> kv_caches;
+  kv_caches.reserve(kNumQueries);
+  for (size_t i = 0; i < kNumQueries; ++i) {
+    kv_caches.emplace_back(model.config, inference, base_rc, ctx.allocator);
+  }
+  AllQueries all_queries;
+  for (size_t i = 0; i < kNumQueries; ++i) {
+    all_queries.Append(PerQuery{
+        .prompt = prompts[i],
+        .image_tokens = images[i],
+        .mutable_pos = 0,
+        .initial_pos = 0,
+        .prefix_end = 0,
+        .kv_cache = kv_caches[i].ToPtr(),
+    });
+  }
+
+  std::vector<std::vector<int>> batch_tokens(kNumQueries);
+  RuntimeConfig batch_rc = base_rc;
+  batch_rc.batch_stream_token = [&](size_t qi, size_t pos, int token, float) {
+    if (pos >= prompts[qi].size()) {
+      batch_tokens[qi].push_back(token);
+    }
+    return true;
+  };
+  TimingInfo timing_info;
+  HWY_DYNAMIC_DISPATCH(GenerateBatchT)(model.config, batch_rc, engine,
+                                       /*rng_stream_base=*/0, *model.weights,
+                                       all_queries, env, timing_info);
+
+  auto kv_row1_cosine = [](const KVCache& a, const KVCache& b) {
+    const BF16* ra = a.kv_cache.Row(1);
+    const BF16* rb = b.kv_cache.Row(1);
+    std::vector<float> va(a.kv_cache.Cols()), vb(b.kv_cache.Cols());
+    for (size_t c = 0; c < va.size(); ++c) va[c] = hwy::F32FromBF16(ra[c]);
+    for (size_t c = 0; c < vb.size(); ++c) vb[c] = hwy::F32FromBF16(rb[c]);
+    return Cosine(va, vb);
+  };
+  for (size_t i = 0; i < kNumQueries; ++i) {
+    KVCache single_kv(model.config, inference, base_rc, ctx.allocator);
+    std::vector<int> single_tokens;
+    RuntimeConfig single_rc = base_rc;
+    single_rc.batch_stream_token = [&](size_t, size_t pos, int token, float) {
+      if (pos >= prompts[i].size()) {
+        single_tokens.push_back(token);
+      }
+      return true;
+    };
+    TimingInfo single_ti;
+    HWY_DYNAMIC_DISPATCH(GenerateSingleT)(
+        PromptInput(prompts[i], images[i]), /*pos=*/0, /*prefix_end=*/0,
+        model.config, single_rc, engine, /*rng_stream_base=*/0, *model.weights,
+        single_kv, env, single_ti);
+    ASSERT_FALSE(batch_tokens[i].empty()) << "query " << i;
+    EXPECT_EQ(batch_tokens[i], single_tokens) << "query " << i;
+    EXPECT_GT(kv_row1_cosine(kv_caches[i], single_kv), 0.9999) << "query " << i;
+  }
+  // Same text with shared image pointer matches; different image diverges.
+  EXPECT_GT(kv_row1_cosine(kv_caches[0], kv_caches[3]), 0.9999);
+  EXPECT_LT(kv_row1_cosine(kv_caches[0], kv_caches[2]), 0.99);
+}
+
+// Verifies mixed multimodal + text-only batched embeddings (leading -2 padding,
+// shared image pointer, variable soft-token counts, and workspace reuse) match
+// single-prompt `ComputeEmbeddingT`. Expects 4 lengths with lengths[0] >= 3,
+// lengths[2] >= 6, and lengths[3] >= 4.
+void CheckBatchedMultimodalMatchesSingle(const std::vector<size_t>& lengths,
+                                         size_t seq_len) {
+  ASSERT_EQ(lengths.size(), 4u);
+  ThreadingContext ctx{ThreadingArgs()};
+  MatMulEnv env(ctx);
+  TestModel model(ctx, Model::EMBEDDING_GEMMA2, PromptWrapping::GEMMA_PT);
+  const ImageTokens img_2tok =
+      MakeImageTokens(2, model.config.model_dim, /*offset=*/0, ctx);
+  const ImageTokens img_4tok =
+      MakeImageTokens(4, model.config.model_dim, /*offset=*/97, ctx);
+
+  std::vector<std::vector<int>> storage =
+      MakePrompts(lengths, model.config.vocab_size);
+  storage[0][0] = storage[0][1] = -2;
+  storage[2][1] = storage[2][2] = storage[2][3] = storage[2][4] = -2;
+  storage[3][1] = storage[3][2] = -2;
+  const std::vector<PromptInput> inputs = {
+      {storage[0], &img_2tok},
+      {storage[1], nullptr},
+      {storage[2], &img_4tok},
+      {storage[3], &img_2tok},
+  };
+
+  InferenceArgs inference;
+  inference.seq_len = seq_len;
+  RuntimeConfig runtime_config;
+  EmbeddingsWorkspace workspace;
+  std::vector<hwy::AlignedVector<float>> text_only, batched;
+  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
+      runtime_config, hwy::Span<const PromptInput>(&inputs[1], 1), model.config,
+      inference, *model.weights, text_only, env, &workspace);
+  HWY_DYNAMIC_DISPATCH(ComputeEmbeddingsT)(
+      runtime_config, inputs, model.config, inference, *model.weights, batched,
+      env, &workspace);
+  ASSERT_EQ(batched.size(), inputs.size());
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    hwy::AlignedVector<float> single;
+    HWY_DYNAMIC_DISPATCH(ComputeEmbeddingT)(runtime_config, inputs[i],
+                                            model.config, inference,
+                                            *model.weights, single, env);
+    EXPECT_NEAR(NormSquared(batched[i]), 1.0, 1e-5);
+    EXPECT_GT(Cosine(single, batched[i]), 0.9999) << "prompt " << i;
+  }
+  EXPECT_LT(Cosine(batched[0], batched[2]), 0.999);
+  EXPECT_GT(Cosine(text_only[0], batched[1]), 0.9999);
+}
+
+TEST(EmbeddingGemma2Test, BatchedMultimodalMatchesSingle) {
+  CheckBatchedMultimodalMatchesSingle({3, 8, 10, 6}, /*seq_len=*/64);
+}
+
+// More rows than `kMaxBatchSize`, hence several groups with length reordering.
+TEST(EmbeddingGemma2Test, BatchedMultimodalSeveralGroups) {
+  CheckBatchedMultimodalMatchesSingle({3, 1500, 1400, 1300}, /*seq_len=*/2048);
 }
 
 }  // namespace
