@@ -199,8 +199,9 @@ KVCache::KVCache(const ModelConfig& config, const InferenceArgs& inference_args,
   const size_t kv_rows =
       hwy::RoundUpTo(tiled_seq_len.value(), kMaxBF16PerVector);
   const size_t cols = config.KVCacheCols();
-  kv_cache = MatStorageT<KV_t>("kv", Extents2D(rows, cols), allocator,
-                               MatPadding::kOdd);
+  // `SeqLen` returns `tiled_seq_len`, hence we also require that many rows.
+  kv_cache = MatStorageT<KV_t>("kv", Extents2D(tiled_seq_len.value(), cols),
+                               allocator, MatPadding::kOdd);
   k_cache = MatStorageT<KV_t>("k", Extents2D(kv_rows, k_v_cols), allocator,
                               MatPadding::kPacked);
   v_cache = MatStorageT<KV_t>("v", Extents2D(kv_rows, k_v_cols), allocator,
@@ -275,7 +276,10 @@ KVCache::KVCache(const ModelConfig& config, const InferenceArgs& inference_args,
     kv_is_scratch = runtime_config.attention_impl == AttentionImpl::kFlash &&
                     !config.is_encoder_decoder && !config.HasMLA();
     size_t projection_cols = config.KVCacheCols();
-    size_t projection_rows = CappedSeqLen(config, inference_args);
+    // Unless scratch, `kv_cache` requires as many rows as `SeqLen` returns,
+    // which is `tiled_seq_len`.
+    size_t projection_rows =
+        hwy::RoundUpTo(CappedSeqLen(config, inference_args), kTileSize);
     if (kv_is_scratch) {
       projection_cols = 0;
       for (const LayerConfig& layer : kv_layer_configs) {
